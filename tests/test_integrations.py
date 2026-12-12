@@ -298,6 +298,7 @@ def test_controller_independent_auto_manual_and_no_repeat(controller: Controller
     controller.connection = ConnectionState.LIVE
     controller.tick()
     assert calls == []
+    assert controller.integration_history(first.id) == controller.integration_history(second.id) == ()
     now[0] = 105
     controller.tick()
     wait_for(qapp, lambda: not any(state.busy for state in controller.integration_states.values()))
@@ -307,7 +308,14 @@ def test_controller_independent_auto_manual_and_no_repeat(controller: Controller
     assert not controller.module("example").auto_enabled and controller.module("second").auto_enabled
     controller.request_profile("example", "b")
     assert calls.count(("example", "b")) == 1
+    assert [(entry.profile_label, entry.automatic, entry.status) for entry in controller.integration_history(first.id)] == [
+        ("B", False, "integration_history_no_commands"), ("A", True, "integration_history_no_commands"),
+    ]
+    assert [(entry.profile_label, entry.automatic, entry.status) for entry in controller.integration_history(second.id)] == [
+        ("A", True, "integration_history_no_commands"),
+    ]
     controller.apply_settings(replace(controller.settings, integrations=()))
+    assert controller.integration_history(first.id) == controller.integration_history(second.id) == ()
     controller.stop()
     assert len(calls) == 3
 
@@ -332,14 +340,43 @@ def test_settings_change_cancels_later_commands(controller: Controller, qapp, mo
     controller.request_profile(module.id, "a")
     try:
         wait_for(qapp, started.is_set)
+        pending, = controller.integration_history(module.id)
+        assert pending.status == "integration_history_pending"
+        controller.request_profile(module.id, "a")
+        rejected, original = controller.integration_history(module.id)
+        assert rejected.status == "integration_history_not_started" and original == pending
         controller.apply_settings(replace(controller.settings, language="uk"))
         release.set()
         wait_for(qapp, lambda: not controller._active)
         state = controller.integration_states[module.id]
         assert len(calls) == 1 and not state.busy and state.active_profile is None
         assert state.result.error == "integration_cancelled"
+        assert controller.integration_history(module.id) == (rejected, replace(pending, status="integration_history_interrupted"))
     finally:
         release.set()
+
+
+def test_rejected_activation_history_survives_disable_and_clears_at_shutdown(controller, qapp):
+    module = module_example()
+    controller.apply_settings(replace(controller.settings, integrations=(module,)))
+    controller.utc = lambda: 1_780_000_000.0
+    controller.request_profile(module.id, "b")
+    entry, = controller.integration_history(module.id)
+    assert (entry.profile_label, entry.automatic, entry.status) == ("B", False, "integration_history_not_started")
+    assert entry.started_at == 1_780_000_000.0
+    controller.apply_settings(replace(controller.settings, integrations=(replace(module, enabled=False),)))
+    controller.apply_settings(replace(controller.settings, integrations=(module,)))
+    assert controller.integration_history(module.id) == (entry,)
+
+    controller.stop()
+    assert controller.integration_history(module.id) == ()
+    next_session = Controller(controller.store)
+    try:
+        assert next_session.module(module.id) == module
+        assert next_session.integration_history(module.id) == ()
+    finally:
+        next_session.stop()
+        qapp.processEvents()
 
 
 def test_editor_shortcut_and_draft_reset(controller: Controller, tmp_path, qapp):
@@ -584,6 +621,8 @@ def test_failed_transition_requires_explicit_retry_from_beginning(controller: Co
     wait_for(qapp, lambda: not state.busy)
     assert calls == ["--off", "--on"] and state.active_profile is None
     assert state.result.completed == 1 and not state.result.success
+    failed, = controller.integration_history(module.id)
+    assert failed.automatic and failed.status == "integration_history_failed"
     now[0] = 125
     controller.tick()
     wait_for(qapp, lambda: not controller._active)
@@ -593,6 +632,9 @@ def test_failed_transition_requires_explicit_retry_from_beginning(controller: Co
     wait_for(qapp, lambda: not state.busy)
     assert calls == ["--off", "--on", "--off", "--on"]
     assert state.active_profile == "b" and state.result.success
+    completed, previous = controller.integration_history(module.id)
+    assert not completed.automatic and completed.status == "integration_history_completed"
+    assert previous == failed
 
 
 def test_no_rule_stale_disable_and_shutdown_do_not_deactivate(controller: Controller, qapp, monkeypatch):

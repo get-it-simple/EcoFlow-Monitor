@@ -51,6 +51,7 @@ class Task(QRunnable):
         self.operation = operation
         self.cancelled = cancelled
         self.signals = TaskSignals()
+        self.integration_history_key: object | None = None
 
     def run(self) -> None:
         result = None
@@ -77,6 +78,14 @@ class IntegrationState:
     gate: AutomationGate[str] = field(default_factory=AutomationGate)
     next_scan: float = 0
     auto_reason: str = "automation_paused"
+
+
+@dataclass(frozen=True)
+class IntegrationHistoryEntry:
+    started_at: float
+    profile_label: str
+    automatic: bool
+    status: str
 
 
 @dataclass(frozen=True)
@@ -108,6 +117,7 @@ class MqttSetup:
 
 class Controller(QObject):
     changed = Signal()
+    integration_history_changed = Signal(str)
     preferences_changed = Signal()
     runtime_preferences_changed = Signal(object)
     devices_ready = Signal(object)
@@ -123,7 +133,7 @@ class Controller(QObject):
     mqtt_readings_ready = Signal(object)
     credential_cache_updated = Signal()
 
-    def __init__(self, store: SettingsStore, credential_store=None, integration_adapter=None, client_factory=None, clock=time.monotonic, credential_cache=None, diagnostics: DiagnosticLog | None = None, *, mqtt_stream=stream_telemetry, native_process_events=False) -> None:
+    def __init__(self, store: SettingsStore, credential_store=None, integration_adapter=None, client_factory=None, clock=time.monotonic, credential_cache=None, diagnostics: DiagnosticLog | None = None, *, mqtt_stream=stream_telemetry, native_process_events=False, utc=time.time) -> None:
         super().__init__()
         self.store = store
         self.credential_store = credential_store if credential_store is not None else CredentialStore()
@@ -131,6 +141,7 @@ class Controller(QObject):
         self._shared_process_snapshot = integration_adapter is None
         self.client_factory = client_factory if client_factory is not None else EcoFlowClient
         self.clock = clock
+        self.utc = utc
         self.credential_cache = credential_cache if credential_cache is not None else SessionCredentialCache(clock=clock)
         self.credential_renewal_required = False
         self.credential_renewal_pending = False
@@ -174,6 +185,7 @@ class Controller(QObject):
         self.quotas_started.connect(self.changed, Qt.ConnectionType.QueuedConnection)
         self._update_demand()
         self.integration_states = {module.id: IntegrationState() for module in self.settings.integrations}
+        self._integration_history: dict[str, dict[object, IntegrationHistoryEntry]] = {}
         self.integration_cache = IntegrationStateStore(store.path.with_name("integration-state.json"))
         self.integration_cache.configure(self.settings.integrations)
         self._generation = 0
@@ -431,6 +443,39 @@ class Controller(QObject):
 
     def module(self, integration_id: str) -> IntegrationDefinition:
         return next(module for module in self.settings.integrations if module.id == integration_id)
+
+    def integration_history(self, integration_id: str) -> tuple[IntegrationHistoryEntry, ...]:
+        return tuple(reversed(self._integration_history.get(integration_id, {}).values()))
+
+    def _record_integration_history(self, integration_id: str, profile_label: str, automatic: bool, task: Task | None = None) -> None:
+        key = object()
+        status = "integration_history_pending" if task is not None else "integration_history_not_started"
+        self._integration_history.setdefault(integration_id, {})[key] = IntegrationHistoryEntry(self.utc(), profile_label, automatic, status)
+        if task is not None:
+            task.integration_history_key = key
+        self.integration_history_changed.emit(integration_id)
+
+    def _finish_integration_history(self, integration_id: str, key: object, outcome: TransitionResult | None, error: Exception | None) -> None:
+        entries = self._integration_history.get(integration_id, {})
+        if key not in entries:
+            return
+        if isinstance(error, ActivityCancelled) or (outcome is not None and outcome.error == "integration_cancelled"):
+            status = "integration_history_interrupted"
+        elif outcome is None or not outcome.success:
+            status = "integration_history_failed"
+        elif outcome.completed:
+            status = "integration_history_completed"
+        else:
+            status = "integration_history_no_commands"
+        entries[key] = replace(entries[key], status=status)
+        self.integration_history_changed.emit(integration_id)
+
+    def _prune_integration_history(self, modules: tuple[IntegrationDefinition, ...]) -> None:
+        removed = self._integration_history.keys() - {module.id for module in modules}
+        for integration_id in removed:
+            del self._integration_history[integration_id]
+        for integration_id in removed:
+            self.integration_history_changed.emit(integration_id)
 
     def start(self, authorized=True) -> None:
         self._started = True
@@ -1173,6 +1218,7 @@ class Controller(QObject):
                 state.result = TransitionResult(False, error="integration_cancelled")
             if not module.enabled:
                 self.integration_states[module.id].observation = IntegrationObservation("integration_disabled")
+        self._prune_integration_history(settings.integrations)
         self.preferences_changed.emit()
         self.changed.emit()
 
@@ -1197,6 +1243,7 @@ class Controller(QObject):
             self.set_system_activity(self._reported_activity)
         if "integrations" in changes:
             self.integration_cache.configure(settings.integrations)
+            self._prune_integration_history(settings.integrations)
         self._update_demand()
         if "integrations" in changes and hasattr(self.integration_adapter, "retain_sessions"):
             self.integration_adapter.retain_sessions(settings.integrations)
@@ -1245,6 +1292,8 @@ class Controller(QObject):
         if not module.enabled or not state.observation.ready or kind in self._active or target is None:
             event("profile_request_rejected", level=logging.WARNING, module_index=module_index, reason="unavailable")
             self.notice = "profile_unavailable"
+            if not automatic and target is not None:
+                self._record_integration_history(integration_id, target.label, automatic)
             self.changed.emit()
             return
         manual_retry = not automatic and module.driver == "afterburner"
@@ -1259,6 +1308,7 @@ class Controller(QObject):
             if not keys <= readings.keys():
                 if not automatic:
                     self.notice = "integration_values_unavailable"
+                    self._record_integration_history(integration_id, target.label, automatic)
                     self.changed.emit()
                 return
             values = {key: readings[key] for key in keys}
@@ -1303,8 +1353,9 @@ class Controller(QObject):
                 self.integration_cache.finish(module, revision, profile_id, outcome.process)
             return profile_id, automatic, outcome
         self._submit(kind, operation)
-        if kind in self._active:
-            self._active[kind].integration_state = state
+        if task := self._active.get(kind):
+            task.integration_state = state
+            self._record_integration_history(integration_id, target.label, automatic, task)
         self.changed.emit()
 
     def tick(self) -> None:
@@ -1478,6 +1529,9 @@ class Controller(QObject):
         if self._stopped:
             self.task_finished.emit(kind)
             return
+        if task is not None and task.integration_history_key is not None:
+            self._finish_integration_history(kind.split(":", 1)[1], task.integration_history_key,
+                                             result[2] if result is not None else None, error)
         if kind == "process_snapshot":
             accepted = self._processes.finish_snapshot(task.snapshot_token, result if error is None else None)
             if accepted and error is not None:
@@ -1708,6 +1762,7 @@ class Controller(QObject):
             return
         event("application_stopping")
         self._stopped = True
+        self._prune_integration_history(())
         if self.telemetry_export.running:
             self.telemetry_export.stop()
         if self._processes is not None:

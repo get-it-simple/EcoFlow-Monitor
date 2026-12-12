@@ -323,6 +323,7 @@ class Dashboard(SettingsWindow):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self.monitoring.close_integration_history()
         self.monitoring.msi_section.set_expanded(False)
         self.visibility_changed.emit(False)
 

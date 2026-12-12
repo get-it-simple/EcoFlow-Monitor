@@ -6,9 +6,10 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QWidget
 import pytest
-from qt_helpers import close_runtime
+from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor import i18n
+from ecoflow_monitor.adapters.integrations import IntegrationObservation, TransitionResult
 from ecoflow_monitor.application import Application
 from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction, afterburner_example
 from ecoflow_monitor.telemetry_values import VALUE_UNITS
@@ -380,6 +381,96 @@ def test_dashboard_and_profile_show_only_intended_windows(tmp_path, qapp):
         dialog.reject()
         dialog.deleteLater()
         close_runtime(runtime, qapp)
+
+
+def test_dashboard_activation_history_opens_updates_and_follows_selection(runtime, qapp, monkeypatch):
+    controller = runtime.controller
+    profile = IntegrationProfile("run", "<b>Profile one</b>")
+    first = IntegrationDefinition("first", "First module", enabled=True, profiles=(profile,))
+    second_profile = replace(profile, label="Profile two")
+    second = replace(first, id="second", label="Second module", profiles=(second_profile,))
+    controller.apply_settings(replace(controller.settings, integrations=(first, second)))
+    controller.integration_states[first.id].observation = IntegrationObservation("integration_ready")
+    monkeypatch.setattr(controller.integration_adapter, "transition", lambda *args, **kwargs: TransitionResult(True, completed=1))
+    runtime.open_dashboard(0)
+    monitoring = runtime.dashboard.monitoring
+    monitoring.msi_section.set_expanded(True)
+    qapp.processEvents()
+
+    button = monitoring.history_button
+    assert button.isVisible() and button.isEnabled() and not button.icon().isNull()
+    assert button.accessibleName() == button.toolTip() == i18n.t("integration_history_title")
+    button.setFocus()
+    QTest.keyClick(button, Qt.Key.Key_Space)
+    dialog = monitoring.history_dialog
+    assert dialog.isVisible() and not dialog.isModal()
+    assert dialog.integration_id == first.id
+
+    def visible_labels():
+        return {label.text(): label for label in dialog.findChildren(QLabel) if label.isVisible()}
+
+    assert i18n.t("integration_history_empty") in visible_labels()
+    monitoring.apply_profile.click()
+    wait_until(qapp, lambda: i18n.t("integration_history_completed") in visible_labels())
+    labels = visible_labels()
+    assert i18n.t("integration_history_pending") not in labels
+    assert labels[profile.label].textFormat() == Qt.TextFormat.PlainText
+    assert any(i18n.t("source_manual") in label and any(char.isdigit() for char in label) for label in labels)
+
+    monitoring.integration_selector.setCurrentIndex(1)
+    assert dialog.integration_id == second.id
+    qapp.processEvents()
+    assert i18n.t("integration_history_empty") in visible_labels()
+    assert not monitoring.apply_profile.isEnabled() and button.isEnabled()
+    runtime.hotkey(f"profile:{second.id}:{second_profile.id}")
+    qapp.processEvents()
+    labels = visible_labels()
+    assert second_profile.label in labels and profile.label not in labels
+    assert i18n.t("integration_history_not_started") in labels
+
+    QTest.keyClick(dialog, Qt.Key.Key_Escape)
+    qapp.processEvents()
+    assert not dialog.isVisible() and button.hasFocus()
+    button.click()
+    assert monitoring.history_dialog is dialog and dialog.isVisible()
+    assert second_profile.label in visible_labels()
+    runtime.hotkey("toggle_monitor")
+    assert not dialog.isVisible()
+    runtime.open_dashboard(0)
+    monitoring.msi_section.set_expanded(True)
+    button.click()
+    assert second_profile.label in visible_labels()
+    controller.apply_settings(replace(controller.settings, integrations=()))
+    assert not dialog.isVisible() and not button.isVisible()
+
+
+@pytest.mark.design
+@pytest.mark.parametrize("language", ["en", "uk"])
+@pytest.mark.parametrize("scale", [1, 2])
+def test_activation_history_scrolls_at_narrow_sizes(runtime, qapp, monkeypatch, language, scale):
+    from PySide6.QtCore import QRect
+    from PySide6.QtGui import QScreen
+    work_area = QRect(0, 0, 950, 660)
+    monkeypatch.setattr(QScreen, "availableGeometry", lambda self: work_area)
+    name = "Довга назва профілю для керування інтеграцією " if language == "uk" else "A long profile name for controlling an integration "
+    profile = IntegrationProfile("run", (name * 4).strip())
+    module = IntegrationDefinition("example", "Example", enabled=True, profiles=(profile,))
+    controller = runtime.controller
+    controller.apply_settings(replace(controller.settings, language=language, scale=scale, integrations=(module,)))
+    for _ in range(14):
+        controller.request_profile(module.id, profile.id)
+    runtime.open_dashboard(0)
+    monitoring = runtime.dashboard.monitoring
+    monitoring.msi_section.set_expanded(True)
+    monitoring.history_button.click()
+    dialog = monitoring.history_dialog
+    dialog.resize(dialog.minimumSize())
+    qapp.processEvents()
+    assert work_area.size().expandedTo(dialog.size()) == work_area.size()
+    assert dialog.content_scroll.horizontalScrollBar().maximum() == 0
+    assert dialog.content_scroll.verticalScrollBar().maximum() > 0
+    names = [label for label in dialog.findChildren(QLabel) if label.text() == profile.label]
+    assert len(names) == 14 and all(label.wordWrap() for label in names)
 
 
 @pytest.mark.design
