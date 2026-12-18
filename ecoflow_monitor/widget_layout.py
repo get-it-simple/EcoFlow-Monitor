@@ -1,4 +1,5 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from itertools import groupby
 
 from ecoflow_monitor.settings import WidgetPreferences
 
@@ -74,13 +75,56 @@ def compact_metric_geometry(sizes: dict[str, tuple[int, int]], width: int, heigh
                            for key in row if preferred_widths.get(key, 0) > sizes[key][0]}
             share = room // max(1, len(needs_space))
             growth = {key: min(shortfall, share) for key, shortfall in needs_space.items()}
-        extra_width = (room - sum(growth.values())) // len(row)
+        extra_width, remainder = divmod(room - sum(growth.values()), len(row))
         x = 0
-        for key in row:
-            cell_width = sizes[key][0] + growth.get(key, 0) + extra_width
+        for index, key in enumerate(row):
+            cell_width = sizes[key][0] + growth.get(key, 0) + extra_width + (index < remainder)
             result[key] = Rectangle(x, y, cell_width, row_height)
             x += cell_width + gap
         y += row_height + gap
+    return result
+
+
+def fit_compact_widths(slots: dict[str, Rectangle], needs: dict[str, tuple[int, int]]) -> dict[str, Rectangle]:
+    result = {}
+    for _, entries in groupby(slots, key=lambda key: slots[key].y):
+        row = list(entries)
+        widths = {key: slots[key].width for key in row}
+        if all(widths[key] >= needs[key][1] for key in row):
+            result.update((key, slots[key]) for key in row)
+            continue
+        for include_unit in (False, True):
+            for key, (number_width, full_width) in ((key, needs[key]) for key in row):
+                deficit = (full_width if include_unit else number_width) - widths[key]
+                if deficit <= 0:
+                    continue
+                donors = [peer for peer in row if peer != key]
+                spare = {}
+                for peer in donors:
+                    peer_number, peer_full = needs[peer]
+                    floor = peer_full if include_unit and widths[peer] >= peer_full else peer_number
+                    spare[peer] = max(0, widths[peer] - floor)
+                if sum(spare.values()) < deficit:
+                    continue
+                widths[key] += deficit
+                for preserve_full in (True, False):
+                    for peer in donors:
+                        available = spare[peer]
+                        if preserve_full:
+                            available = min(available, max(0, widths[peer] - needs[peer][1]))
+                        transfer = min(deficit, available)
+                        widths[peer] -= transfer
+                        spare[peer] -= transfer
+                        deficit -= transfer
+                        if not deficit:
+                            break
+                    if not deficit:
+                        break
+        offset = 0
+        for key in row:
+            slot = slots[key]
+            result[key] = replace(slot, x=slot.x + offset, width=widths[key])
+            offset += widths[key] - slot.width
     return result
 
 
