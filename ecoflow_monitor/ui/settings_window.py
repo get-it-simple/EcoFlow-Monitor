@@ -1062,45 +1062,53 @@ class SettingsWindow(QDialog):
             editor.set_validation_error(hotkey_error_text(HotkeyError(matching), self.integrations_editor.modules()) if matching else "")
 
     def sync_runtime_preferences(self, changes):
-        if self._loading or "widget" not in changes:
+        if self._loading or not ({"widget", "animations"} & changes.keys()):
             return
         self._loading = True
         try:
-            current = changes["widget"]
-            fields = changes.get("widget_fields") or tuple(name for name in current.__dataclass_fields__ if getattr(current, name) != getattr(self._baseline.widget, name))
-            if "enabled" in fields:
-                with QSignalBlocker(self.main_enabled):
-                    self.main_enabled.setChecked(current.enabled)
-            baseline_edits = {name: getattr(current, name) for name in fields}
-            for name, control in (("scale", self.main_scale), ("above_taskbar", self.mini_above), ("show_device_name", self.widget_device_name), ("show_connection_status", self.widget_connection_status), ("labels_visible", self.widget_labels), ("values_on_hover", self.widget_values_hover)):
-                if name in fields:
-                    with QSignalBlocker(control):
-                        if name == "scale":
-                            self._held_scales.pop(self.main_scale, None)
-                            self._scale_preview_timers[self.main_scale].stop()
-                            control.setValue(current.scale * 100)
-                        else:
-                            control.setChecked(getattr(current, name))
-            if "dock" in fields:
-                with QSignalBlocker(self.dock):
-                    self.dock.setCurrentIndex(max(0, self.dock.findData(current.dock)))
-            metric_fields = {"small_metrics", "large_metrics", "expanded_metrics", "metric_order"} & set(fields)
-            if metric_fields:
-                draft = replace(self._widget_draft(), **{name: getattr(current, name) for name in metric_fields})
-                self.metrics.load(replace(self.controller.settings, widget=draft))
-            if "overlay" in fields:
-                overlay_fields = changes.get("widget_overlay_fields") or tuple(name for name in current.overlay.__dataclass_fields__ if getattr(current.overlay, name) != getattr(self._baseline.widget.overlay, name))
-                for name, control in self.overlay_fields["main"].items():
-                    if name in overlay_fields:
+            baseline_edits = {}
+            if "animations" in changes:
+                with QSignalBlocker(self.animations):
+                    self.animations.setChecked(changes["animations"])
+                baseline_edits["animations"] = changes["animations"]
+            if "widget" in changes:
+                current = changes["widget"]
+                fields = changes.get("widget_fields") or tuple(name for name in current.__dataclass_fields__ if getattr(current, name) != getattr(self._baseline.widget, name))
+                if "enabled" in fields:
+                    with QSignalBlocker(self.main_enabled):
+                        self.main_enabled.setChecked(current.enabled)
+                widget_edits = {name: getattr(current, name) for name in fields}
+                for name, control in (("scale", self.main_scale), ("above_taskbar", self.mini_above), ("show_device_name", self.widget_device_name), ("show_connection_status", self.widget_connection_status), ("labels_visible", self.widget_labels), ("values_on_hover", self.widget_values_hover)):
+                    if name in fields:
                         with QSignalBlocker(control):
-                            control.setChecked(getattr(current.overlay, name))
-                baseline_edits["overlay"] = replace(self._baseline.widget.overlay, **{name: getattr(current.overlay, name) for name in overlay_fields})
-            if "opacity" in fields:
-                with QSignalBlocker(self.main_alpha):
-                    self.main_alpha.setValue(current.opacity * 100)
-                with QSignalBlocker(self.materials["main"]):
-                    self.materials["main"].setCurrentIndex(0 if current.opacity == 1 else 2 if current.opacity == 0 else 1)
-            self._baseline = replace(self._baseline, widget=replace(self._baseline.widget, **baseline_edits))
+                            if name == "scale":
+                                self._held_scales.pop(self.main_scale, None)
+                                self._scale_preview_timers[self.main_scale].stop()
+                                control.setValue(current.scale * 100)
+                            else:
+                                control.setChecked(getattr(current, name))
+                if "dock" in fields:
+                    with QSignalBlocker(self.dock):
+                        self.dock.setCurrentIndex(max(0, self.dock.findData(current.dock)))
+                metric_fields = {"small_metrics", "large_metrics", "expanded_metrics", "metric_order"} & set(fields)
+                if metric_fields:
+                    draft = replace(self._widget_draft(), **{name: getattr(current, name) for name in metric_fields})
+                    self.metrics.load(replace(self.controller.settings, widget=draft))
+                if "overlay" in fields:
+                    overlay_fields = changes.get("widget_overlay_fields") or tuple(name for name in current.overlay.__dataclass_fields__ if getattr(current.overlay, name) != getattr(self._baseline.widget.overlay, name))
+                    for name, control in self.overlay_fields["main"].items():
+                        if name in overlay_fields:
+                            with QSignalBlocker(control):
+                                control.setChecked(getattr(current.overlay, name))
+                    widget_edits["overlay"] = replace(self._baseline.widget.overlay, **{name: getattr(current.overlay, name) for name in overlay_fields})
+                if "opacity" in fields:
+                    with QSignalBlocker(self.main_alpha):
+                        self.main_alpha.setValue(current.opacity * 100)
+                    with QSignalBlocker(self.materials["main"]):
+                        self.materials["main"].setCurrentIndex(0 if current.opacity == 1 else 2 if current.opacity == 0 else 1)
+                baseline_edits["widget"] = replace(self._baseline.widget, **widget_edits)
+            if baseline_edits:
+                self._baseline = replace(self._baseline, **baseline_edits)
         finally:
             self._loading = False
         self._refresh_appearance_examples()

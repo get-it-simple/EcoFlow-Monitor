@@ -1248,7 +1248,7 @@ class Controller(QObject):
         if "integrations" in changes and hasattr(self.integration_adapter, "retain_sessions"):
             self.integration_adapter.retain_sessions(settings.integrations)
         if self.preview is not None:
-            immediate = {name: value for name, value in changes.items() if name in {"mini_enabled", "main_enabled", "mini_position", "monitor_geometry"}}
+            immediate = {name: value for name, value in changes.items() if name in {"mini_enabled", "main_enabled", "mini_position", "monitor_geometry", "animations"}}
             if "widget" in changes:
                 fields = widget_fields or tuple(name for name in settings.widget.__dataclass_fields__ if getattr(previous.widget, name) != getattr(settings.widget, name))
                 edits = {name: getattr(settings.widget, name) for name in fields}

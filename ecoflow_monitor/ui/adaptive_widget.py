@@ -437,6 +437,11 @@ class AdaptiveWidget(QFrame):
 
     def _menu_opened(self):
         self.overlay.menu.addSeparator()
+        animations = self.overlay.menu.addAction(t("animations"))
+        animations.setCheckable(True)
+        animations.setChecked(self.controller.settings.animations)
+        animations.triggered.connect(
+            lambda checked: self.controller.update_preferences(animations=checked))
         self.overlay.menu.addAction(t("open_dashboard"), self.open_dashboard)
         self.toolbar.show()
 
