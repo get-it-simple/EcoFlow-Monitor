@@ -19,8 +19,8 @@ class Dashboard(SettingsWindow):
     visibility_changed = Signal(bool)
     startup_requested = Signal()
 
-    def __init__(self, controller, open_mini):
-        super().__init__(controller)
+    def __init__(self, controller, open_mini, *, debug: bool = False):
+        super().__init__(controller, debug=debug)
         self._quitting = False
         self._scale = 1
         self._screen_tracker = ScreenTracker(self, self._screen_changed)
@@ -323,6 +323,7 @@ class Dashboard(SettingsWindow):
 
     def hideEvent(self, event):
         super().hideEvent(event)
+        self.monitoring.close_integration_history()
         self.monitoring.msi_section.set_expanded(False)
         self.visibility_changed.emit(False)
 
@@ -349,6 +350,7 @@ class Dashboard(SettingsWindow):
         self._draft_changed()
 
     def closeEvent(self, event):
+        self.device_profiles.cancel_station_setup()
         if self._quitting:
             event.accept()
             return

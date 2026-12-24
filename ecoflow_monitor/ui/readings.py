@@ -1,12 +1,14 @@
+from math import ceil
+
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt
 from PySide6.QtGui import QColor, QFont, QFontMetricsF, QPainter
 from PySide6.QtWidgets import QLayout, QSizePolicy, QVBoxLayout, QWidget
 
 from ecoflow_monitor.i18n import t
-from ecoflow_monitor.ui.common import duration, metric_text, number
+from ecoflow_monitor.ui.common import NUMBER_UNIT_SEPARATOR, duration, metric_text, number
 from ecoflow_monitor.ui.metrics import metric_label, metric_tooltip
 from ecoflow_monitor.ui.tokens import COLORS, RADIUS
-from ecoflow_monitor.ui.typography import ValueLabel
+from ecoflow_monitor.ui.typography import OUTLINE_INSET, ValueLabel
 from ecoflow_monitor.ui.motion import MotionSurface, motion_driver, wave
 
 
@@ -45,15 +47,17 @@ class MetricReading(MotionSurface):
         self.configure(1)
         self.refresh()
 
-    def configure(self, scale, size=24, clear=False, labels=True, hover=False, padding=0, minimum_width=100, label_width=None, *, fit=False, reserved_bottom=0, fixed_slot=False):
+    def configure(self, scale, size=24, clear=False, labels=True, hover=False, padding=0, minimum_width=100, label_width=None, *, fit=False, reserved_bottom=0, fixed_slot=False, center_value=False, compact_units=False):
         self.motion_radius = RADIUS["card"] * scale
-        signature = (scale, size, clear, labels, hover, padding, minimum_width, label_width, fit, reserved_bottom, fixed_slot)
+        signature = (scale, size, clear, labels, hover, padding, minimum_width, label_width, fit, reserved_bottom, fixed_slot, center_value, compact_units)
         if getattr(self, "_configuration", None) == signature:
             self.refresh()
             return
         self._configuration = signature
         self.fit_values = fit
         self.fixed_slot = fixed_slot
+        self.compact_units = compact_units
+        self.value.setAlignment(Qt.AlignmentFlag.AlignCenter if center_value else Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self._value_bottom = round(reserved_bottom * scale)
         self._fit_signature = None
         policy = self.value.sizePolicy()
@@ -130,6 +134,34 @@ class MetricReading(MotionSurface):
         if self.value.styleSheet() != style:
             self.value.setStyleSheet(style)
 
+    def _baseline_pixels(self):
+        scale, size = self._configuration[:2]
+        return max(1, round(size * scale))
+
+    def _numeric_value(self):
+        numeric, _, unit = self._display.rpartition(NUMBER_UNIT_SEPARATOR)
+        return numeric if unit in {"%", t("unit_watt")} and numeric else self._display
+
+    def _text_bounds(self, metrics, text, width):
+        flags = Qt.TextFlag.TextWordWrap if self.value.wordWrap() else Qt.TextFlag.TextSingleLine
+        bounds = metrics.boundingRect(QRectF(0, 0, max(1, width), 1000000), flags, text)
+        if not self.value.wordWrap():
+            bounds.setWidth(max(bounds.width(), metrics.horizontalAdvance(text)))
+        return bounds
+
+    def baseline_value_widths(self) -> tuple[int, int]:
+        font = QFont(self.value.font())
+        font.setPixelSize(self._baseline_pixels())
+        metrics = QFontMetricsF(font)
+        margins = self.box.contentsMargins()
+        inset = margins.left() + margins.right() + 2 * (self.value.margin() + self.value.frameWidth())
+        if self.value.outlined:
+            inset += 2 * OUTLINE_INSET
+        numeric = self._numeric_value()
+        full_width = ceil(self._text_bounds(metrics, self._display, 1000000).width()) + inset
+        numeric_width = full_width if numeric == self._display else ceil(self._text_bounds(metrics, numeric, 1000000).width()) + inset
+        return numeric_width, full_width
+
     def fit_value(self):
         if not (self.fit_values or self.fixed_slot):
             return
@@ -138,39 +170,54 @@ class MetricReading(MotionSurface):
             self.label.setFixedHeight(self._label_height(self.width() - margins.left() - margins.right()))
         self.box.activate()
         rect = self.value.contentsRect()
+        if self.value.margin():
+            margin = self.value.margin()
+            rect.adjust(margin, margin, -margin, -margin)
         if self.value.outlined:
-            rect.adjust(2, 2, -2, -2)
+            rect.adjust(OUTLINE_INSET, OUTLINE_INSET, -OUTLINE_INSET, -OUTLINE_INSET)
         if not self.fit_values:
-            self._update_value_text(rect)
+            self._update_value_text(rect, self._display)
             return
-        text = self._reference_value()
-        signature = (rect.width(), rect.height(), text, self.value.font().family(), self.value.wordWrap())
-        if getattr(self, "_fit_signature", None) != signature:
-            self._fit_signature = signature
-            scale, size = self._configuration[:2]
-            baseline = max(1, round(size * scale))
-            lower, upper = baseline, max(baseline, rect.height())
-            font = QFont(self.value.font())
-            flags = Qt.TextFlag.TextWordWrap if self.value.wordWrap() else Qt.TextFlag.TextSingleLine
+        reference = self._reference_value()
+        displayed = self._display
+        if self.compact_units and self.baseline_value_widths()[1] > self.width():
+            displayed = self._numeric_value()
+        signature = (rect.size(), reference, self.value.font().family(), self.value.wordWrap())
+        baseline = self._baseline_pixels()
+        font = QFont(self.value.font())
+
+        def fits(text, pixels):
+            font.setPixelSize(pixels)
+            bounds = self._text_bounds(QFontMetricsF(font), text, rect.width())
+            return bounds.width() <= rect.width() and max(bounds.height(), pixels * 1.25) <= rect.height()
+
+        def largest_fit(text, upper):
+            lower = baseline
             while lower < upper:
                 pixels = (lower + upper + 1) // 2
-                font.setPixelSize(pixels)
-                metrics = QFontMetricsF(font)
-                bounds = metrics.boundingRect(QRectF(0, 0, max(1, rect.width()), 1000000), flags, text)
-                if bounds.width() <= rect.width() and max(bounds.height(), pixels * 1.25) <= rect.height():
+                if fits(text, pixels):
                     lower = pixels
                 else:
                     upper = pixels - 1
-            self._fitted_pixels = lower
-        self._value_font(self._fitted_pixels)
-        self._update_value_text(rect)
+            return lower
 
-    def _update_value_text(self, rect):
-        displayed = self._display
+        if getattr(self, "_fit_signature", None) != signature:
+            self._fit_signature = signature
+            self._fitted_pixels = largest_fit(reference, rect.height())
+        pixels = self._fitted_pixels
+        if pixels > baseline and displayed.strip() and not fits(displayed, pixels) and fits(displayed, baseline):
+            pixels = largest_fit(displayed, pixels - 1)
+        self._value_font(pixels)
+        self._update_value_text(rect, displayed)
+
+    def _update_value_text(self, rect, displayed):
         if displayed.strip():
             font = QFontMetricsF(self.value.font())
-            flags = Qt.TextFlag.TextWordWrap if self.value.wordWrap() else Qt.TextFlag.TextSingleLine
-            bounds = font.boundingRect(QRectF(0, 0, max(1, rect.width()), 1000000), flags, displayed)
+            if self.fit_values:
+                bounds = self._text_bounds(font, displayed, rect.width())
+            else:
+                flags = Qt.TextFlag.TextWordWrap if self.value.wordWrap() else Qt.TextFlag.TextSingleLine
+                bounds = font.boundingRect(QRectF(0, 0, max(1, rect.width()), 1000000), flags, displayed)
             if bounds.width() > rect.width() or bounds.height() > rect.height():
                 displayed = font.elidedText(displayed, Qt.TextElideMode.ElideRight, max(0, rect.width()))
         if self.value.text() != displayed:

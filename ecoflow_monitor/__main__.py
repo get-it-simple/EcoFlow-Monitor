@@ -23,6 +23,7 @@ def main() -> int:
         return helper_main(sys.argv[1:])
     parser = argparse.ArgumentParser(description="EcoFlow device monitoring and saved GPU profile automation")
     parser.add_argument("--settings", type=Path)
+    parser.add_argument("--debug", action="store_true", help="Enable guided setup for already supported stations")
     parser.add_argument("--autostart", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=__version__)
     parser.add_argument("--shutdown-for-update", action="store_true", help=argparse.SUPPRESS)
@@ -71,7 +72,7 @@ def run_application(app, args, settings_path, guard) -> int:
 
 
 def _run_application(app, args, settings_path, guard, diagnostics) -> int:
-    runtime = Application(settings_path, native=not args.smoke_test, diagnostics=diagnostics)
+    runtime = Application(settings_path, native=not args.smoke_test, diagnostics=diagnostics, debug=args.debug)
     if not args.smoke_test:
         enable_efficiency_mode()
     if guard is not None:

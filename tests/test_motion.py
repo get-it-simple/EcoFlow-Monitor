@@ -3,8 +3,9 @@ import json
 from pathlib import Path
 import sys
 
-from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QRectF
+from PySide6.QtCore import QCoreApplication, QEvent, QPoint, QRect, QRectF, Qt
 from PySide6.QtGui import QImage, QPainter
+from PySide6.QtTest import QTest
 import pytest
 from qt_helpers import close_runtime
 
@@ -222,6 +223,72 @@ def test_global_switch_system_preference_and_cancel_apply_to_every_effect(runtim
     assert not runtime.motion_driver.enabled
     assert not SettingsStore(runtime.controller.store.path).load().animations
     assert runtime.controller.settings.capacity_wh == 3456
+
+
+@pytest.mark.parametrize(("language", "label"), [("en", "Animations"), ("uk", "Анімації")])
+def test_animation_menu_actions_share_saved_preference_and_keep_dashboard_draft(runtime, qapp, language, label):
+    i18n.setup(language)
+    runtime.preferences()
+    runtime.open_dashboard(0)
+    qapp.processEvents()
+    runtime.dashboard.capacity.setValue(3456)
+    runtime.dashboard._draft_changed()
+    tray_menu = runtime.tray.contextMenu()
+    tray_menu.popup(QPoint(0, 0))
+    tray_action = next(action for action in tray_menu.actions() if action.text() == label)
+    assert tray_action.isCheckable() and tray_action.isChecked()
+    tray_menu.setActiveAction(tray_action)
+    QTest.keyClick(tray_menu, Qt.Key.Key_Return)
+    tray_menu.hide()
+    assert not runtime.controller.settings.animations
+    assert not runtime.motion_driver.enabled
+    assert runtime.dashboard.animations.isChecked() is False
+    assert runtime.dashboard.capacity.value() == 3456
+    tray_menu.aboutToShow.emit()
+    assert not next(action for action in tray_menu.actions() if action.text() == label).isChecked()
+    assert not SettingsStore(runtime.controller.store.path).load().animations
+
+    widget_menu = runtime.widget.overlay.menu
+    widget_menu.aboutToShow.emit()
+    widget_action = next(action for action in widget_menu.actions() if action.text() == label)
+    assert widget_action.isCheckable() and not widget_action.isChecked()
+    widget_action.trigger()
+    assert runtime.controller.settings.animations
+    assert runtime.motion_driver.enabled
+    assert runtime.dashboard.animations.isChecked() is True
+    assert runtime.dashboard.capacity.value() == 3456
+    assert SettingsStore(runtime.controller.store.path).load().animations
+    runtime.dashboard.save()
+    saved = SettingsStore(runtime.controller.store.path).load()
+    assert saved.animations and saved.capacity_wh == 3456
+
+
+def test_animation_menu_preference_survives_settings_cancel_and_system_gate(runtime, qapp):
+    runtime.open_dashboard(0)
+    qapp.processEvents()
+    runtime.dashboard.capacity.setValue(3456)
+    runtime.dashboard._draft_changed()
+    tray_menu = runtime.tray.contextMenu()
+    tray_menu.aboutToShow.emit()
+    tray_action = next(action for action in tray_menu.actions()
+                       if action.text() == i18n.t("animations"))
+    tray_action.trigger()
+    assert not runtime.controller.settings.animations
+    runtime.dashboard.reject()
+    assert not runtime.controller.settings.animations
+    assert not SettingsStore(runtime.controller.store.path).load().animations
+
+    qapp.setProperty("system_animations", False)
+    runtime.widget.overlay.menu.aboutToShow.emit()
+    widget_action = next(action for action in runtime.widget.overlay.menu.actions()
+                         if action.text() == i18n.t("animations"))
+    widget_action.trigger()
+    assert runtime.controller.settings.animations
+    assert not runtime.motion_driver.enabled
+    assert not runtime.motion_driver._timer.isActive()
+    assert SettingsStore(runtime.controller.store.path).load().animations
+    qapp.setProperty("system_animations", True)
+    assert runtime.motion_driver.enabled
 
 
 def test_same_error_never_replays_entry_and_recovery_allows_new_entry(runtime):

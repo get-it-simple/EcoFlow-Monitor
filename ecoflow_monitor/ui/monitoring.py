@@ -2,16 +2,19 @@ from datetime import datetime
 import math
 
 from PySide6.QtCore import QEvent, Qt, QTimer
-from PySide6.QtWidgets import QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtGui import QIcon
+from PySide6.QtWidgets import QBoxLayout, QFrame, QGridLayout, QHBoxLayout, QLabel, QToolButton, QVBoxLayout, QWidget
 
 from ecoflow_monitor.i18n import t
 from ecoflow_monitor.ui.common import action, effective_scale, hint, number, profile_tooltip
 from ecoflow_monitor.ui.components import ActionLayout, SelectField as QComboBox, SettingRow, StatusBadge, Switch
+from ecoflow_monitor.ui.integration_history import IntegrationHistoryWindow
 from ecoflow_monitor.ui.limits import ChargeLimits
 from ecoflow_monitor.ui.metrics import metric_label, metric_tooltip
 from ecoflow_monitor.ui.notifications import NotificationIndicator
 from ecoflow_monitor.ui.credential_renewal import CredentialRenewalBanner
 from ecoflow_monitor.ui.readings import EnergyBalance, MetricReading
+from ecoflow_monitor.ui.reference_style import icon_path
 from ecoflow_monitor.ui.sections import CollapsibleSection
 from ecoflow_monitor.ui.tokens import GEOMETRY, RADIUS, REFLOW_INTERVAL_MS, SPACE
 from ecoflow_monitor.ui.motion import MotionMessage, MotionSurface
@@ -111,7 +114,18 @@ class MonitoringPage(QWidget):
         self.integration_selector = QComboBox()
         self.integration_selector.setAccessibleName(t("integrations"))
         self.integration_selector.currentIndexChanged.connect(self.refresh_integrations)
-        self.msi_section.content.addWidget(self.integration_selector)
+        integration_row = QHBoxLayout()
+        integration_row.addWidget(self.integration_selector, 1)
+        self.history_button = QToolButton(self)
+        self.history_button.setObjectName("integration_history")
+        self.history_button.setProperty("icon_button", True)
+        self.history_button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.history_button.setIcon(QIcon(icon_path("message_history")))
+        self.history_button.clicked.connect(self.open_integration_history)
+        integration_row.addWidget(self.history_button)
+        self.msi_section.content.addLayout(integration_row)
+        self.history_dialog: IntegrationHistoryWindow | None = None
+        controller.integration_history_changed.connect(self.refresh_integration_history)
         self.auto_toggle = Switch(t("automatic_mode"))
         self.auto_toggle.toggled.connect(self.set_auto)
         self.msi_section.content.addWidget(SettingRow(t("automatic_mode"), self.auto_toggle))
@@ -319,10 +333,16 @@ class MonitoringPage(QWidget):
                 self.integration_selector.addItem(module.label, module.id)
             self.integration_selector.setCurrentIndex(max(0, self.integration_selector.findData(selected)))
             self.integration_selector.blockSignals(False)
+        history_title = t("integration_history_title")
+        self.history_button.setToolTip(history_title)
+        self.history_button.setAccessibleName(history_title)
         identity = self.integration_selector.currentData()
         if not identity:
+            self.close_integration_history()
             return
         module = self.controller.module(identity)
+        if self.history_dialog is not None and self.history_dialog.isVisible():
+            self.history_dialog.present(module)
         state = self.controller.integration_states[identity]
         self.auto_toggle.blockSignals(True)
         self.auto_toggle.setChecked(module.auto_enabled)
@@ -341,6 +361,29 @@ class MonitoringPage(QWidget):
         self.profile_choice.setToolTip(self.profile_choice.currentData(Qt.ItemDataRole.ToolTipRole) or "")
         self.apply_profile.setText(t("integration_retry") if state.result and not state.result.success else t("integration_apply"))
         self.apply_profile.setEnabled(state.observation.ready and not state.busy and bool(module.profiles))
+
+    def open_integration_history(self) -> None:
+        identity = self.integration_selector.currentData()
+        if not identity:
+            return
+        if self.history_dialog is None:
+            self.history_dialog = IntegrationHistoryWindow(self.controller, self.history_button)
+        self.history_dialog.present(self.controller.module(identity))
+        self.history_dialog.show()
+        self.history_dialog.raise_()
+        self.history_dialog.activateWindow()
+
+    def refresh_integration_history(self, identity: str) -> None:
+        if (self.history_dialog is not None and self.history_dialog.isVisible()
+                and identity == self.integration_selector.currentData()):
+            for module in self.controller.settings.integrations:
+                if module.enabled and module.id == identity:
+                    self.history_dialog.present(module, history_changed=True)
+                    break
+
+    def close_integration_history(self) -> None:
+        if self.history_dialog is not None:
+            self.history_dialog.close()
 
     def set_auto(self, enabled):
         if identity := self.integration_selector.currentData():

@@ -90,6 +90,8 @@ If Python 3.11 is not installed, choose a newer installed version explicitly.
 - Open **Integrations** to manage modules. Expand **Integrations** in Monitoring to
   select an enabled integration and profile, then click
   **Apply profile**. Manual selection turns off Auto for that integration only.
+  Use **Integration activation history** beside the selector to review manual and
+  automatic attempts from the current app session. Exiting the app clears the history.
 
 ## Features
 

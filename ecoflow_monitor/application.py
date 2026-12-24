@@ -26,7 +26,7 @@ from ecoflow_monitor.ui.confirmations import ConfirmationCoordinator, Confirmati
 
 
 class Application(QObject):
-    def __init__(self, settings_path: Path, native: bool = True, controller: Controller | None = None, diagnostics=None):
+    def __init__(self, settings_path: Path, native: bool = True, controller: Controller | None = None, diagnostics=None, *, debug: bool = False):
         super().__init__()
         self.native = native
         self._startup_pending = False
@@ -49,7 +49,7 @@ class Application(QObject):
         self.widget = AdaptiveWidget(self.controller, self.open_dashboard)
         self.widget.overlay.request = self.set_overlay
         self.main = self.mini = self.widget
-        self.dashboard = Dashboard(self.controller, lambda: self.controller.update_widget(enabled=True))
+        self.dashboard = Dashboard(self.controller, lambda: self.controller.update_widget(enabled=True), debug=debug)
         self.window = self.dashboard
         self.confirmations = ConfirmationCoordinator(self.dashboard, self)
         self.controller.interactions = self.confirmations
@@ -170,6 +170,10 @@ class Application(QObject):
         self.main_action.setCheckable(True)
         self.main_action.triggered.connect(lambda checked: self.controller.update_widget(enabled=checked))
         self.mini_action = self.main_action
+        self.animations_action = self.menu.addAction(t("animations"))
+        self.animations_action.setCheckable(True)
+        self.animations_action.triggered.connect(
+            lambda checked: self.controller.update_preferences(animations=checked))
         self.menu.addAction(t("settings"), self.open_settings)
         self.menu.addAction(t("recover_widgets"), self.recover_widgets)
         for overlay in (self.widget.overlay,):
@@ -216,6 +220,7 @@ class Application(QObject):
             return
         self.monitor_action.setChecked(self.window.isVisible())
         self.main_action.setChecked(self.controller.ui_settings.widget.enabled)
+        self.animations_action.setChecked(self.controller.settings.animations)
         if self._activity_paused:
             return
         handles = set()

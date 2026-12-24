@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QApplication, QFrame, QGridLayout, QHBoxLayout, QL
 
 from ecoflow_monitor.i18n import t
 from ecoflow_monitor.settings import METRICS
-from ecoflow_monitor.widget_layout import Rectangle, compact_metric_geometry, details_placement, widget_layout
+from ecoflow_monitor.widget_layout import Rectangle, compact_metric_geometry, details_placement, fit_compact_widths, widget_layout
 from ecoflow_monitor.ui.common import ScreenTracker, effective_scale, scaled_font, status_color, status_tooltip
 from ecoflow_monitor.ui.components import StatusBadge
 from ecoflow_monitor.ui.focus import FocusBinding
@@ -254,6 +254,8 @@ class AdaptiveWidget(QFrame):
         if signature == getattr(self, "_layout_signature", None):
             for key in self.composition.visible:
                 self.readings[key].refresh()
+            if self.composition.mode == "minimal":
+                self._place_compact_readings()
             for key in self.composition.details:
                 self.details.readings[key].refresh()
             self.progress.refresh()
@@ -290,7 +292,8 @@ class AdaptiveWidget(QFrame):
             compact_label_width = max(1, target_width - round(2 * padding * scale)) if probe.mode != "large" or probe.wide else None
             for key, reading in self.readings.items():
                 reading.material = self.shell.material
-                reading.configure(scale, value_size, preferences.opacity == 0, labels, preferences.values_on_hover and not minimal, padding, 0, compact_label_width, fit=True)
+                reading.configure(scale, value_size, preferences.opacity == 0, labels, preferences.values_on_hover and not minimal,
+                                  padding, 0, compact_label_width, fit=True, center_value=True, compact_units=minimal)
                 if minimal or key not in candidates:
                     continue
                 card_height = max(card_height, reading.baseline_size(target_width).height())
@@ -303,6 +306,7 @@ class AdaptiveWidget(QFrame):
                 compact = compact_metric_geometry(sizes, available_width, usable_height, gap, preferred_widths=preferred_widths)
                 columns = sum(rect.y == 0 for rect in compact.values())
                 capacity = len(compact)
+                self._compact_slots = {key: replace(rect, x=inset + rect.x, y=y + rect.y) for key, rect in compact.items()}
             self.composition = widget_layout(preferences, width, height, columns, rows, WIDGET, capacity=capacity)
             self.labels = {key: self.readings[key].value for key in self.composition.visible}
             for key, reading in self.readings.items():
@@ -310,18 +314,19 @@ class AdaptiveWidget(QFrame):
             visible_count = len(self.composition.visible)
             used_rows = math.ceil(visible_count / columns) if visible_count and not minimal else 0
             row_height = card_height if not used_rows else max(card_height, (usable_height - gap * (used_rows - 1)) // used_rows)
-            for index, key in enumerate(self.composition.visible):
-                reading = self.readings[key]
-                if minimal:
-                    rect = compact[key]
-                    reading.setGeometry(inset + rect.x, y + rect.y, rect.width, rect.height)
-                else:
+            if minimal:
+                self._place_compact_readings()
+            else:
+                for index, key in enumerate(self.composition.visible):
+                    reading = self.readings[key]
                     reading.setGeometry(inset + index % columns * (target_width + gap), y + index // columns * (row_height + gap), target_width, row_height)
-                if key == "battery_level" and probe.mode == "large" and not probe.wide and row_height >= round(124 * scale):
-                    reading.configure(scale, WIDGET["heroValueSize"], preferences.opacity == 0, labels, preferences.values_on_hover, padding, 0, fit=True, reserved_bottom=16)
-                    if reading.baseline_size(target_width).width() > target_width:
-                        reading.configure(scale, value_size, preferences.opacity == 0, labels, preferences.values_on_hover, padding, 0, fit=True, reserved_bottom=16)
-                reading.fit_value()
+                    if key == "battery_level" and probe.mode == "large" and not probe.wide and row_height >= round(124 * scale):
+                        reading.configure(scale, WIDGET["heroValueSize"], preferences.opacity == 0, labels, preferences.values_on_hover,
+                                          padding, 0, fit=True, reserved_bottom=16, center_value=True)
+                        if reading.baseline_size(target_width).width() > target_width:
+                            reading.configure(scale, value_size, preferences.opacity == 0, labels, preferences.values_on_hover,
+                                              padding, 0, fit=True, reserved_bottom=16, center_value=True)
+                    reading.fit_value()
             self.progress.configure(scale, self.shell.material)
             self.progress.setGeometry(round(padding * scale), self.battery.height() - round((padding + 12) * scale), max(1, self.battery.width() - round(2 * padding * scale)), round(12 * scale))
             self.progress.setVisible("battery_level" in self.composition.visible and probe.mode == "large" and not probe.wide and row_height >= round(124 * scale))
@@ -365,6 +370,14 @@ class AdaptiveWidget(QFrame):
                 sizes[key] = (min(cell_width, size.width()), size.height())
                 preferred_widths[key] = size.width()
         return sizes, preferred_widths
+
+    def _place_compact_readings(self):
+        needs = {key: self.readings[key].baseline_value_widths() for key in self._compact_slots}
+        for key, rect in fit_compact_widths(self._compact_slots, needs).items():
+            reading = self.readings[key]
+            if reading.geometry().getRect() != (rect.x, rect.y, rect.width, rect.height):
+                reading.setGeometry(rect.x, rect.y, rect.width, rect.height)
+                reading.fit_value()
 
     def _update_details(self):
         if not hasattr(self, "composition"):
@@ -424,6 +437,11 @@ class AdaptiveWidget(QFrame):
 
     def _menu_opened(self):
         self.overlay.menu.addSeparator()
+        animations = self.overlay.menu.addAction(t("animations"))
+        animations.setCheckable(True)
+        animations.setChecked(self.controller.settings.animations)
+        animations.triggered.connect(
+            lambda checked: self.controller.update_preferences(animations=checked))
         self.overlay.menu.addAction(t("open_dashboard"), self.open_dashboard)
         self.toolbar.show()
 

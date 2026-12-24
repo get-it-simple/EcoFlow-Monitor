@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import threading
+import time
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QWidget
@@ -372,6 +373,98 @@ def test_unsaved_credentials_do_not_replace_active_account_catalog(runtime, qapp
     assert controller.catalog == original
     assert controller.metadata.name("ACTIVE") == "Active station"
     assert controller.metadata.name("DRAFT") == "DRAFT"
+
+
+def test_station_preview_uses_discovery_credentials_and_does_not_update_monitoring(runtime, qapp):
+    from ecoflow_monitor.station_setup import QuotaSample
+
+    controller = runtime.controller
+    credentials = Credentials("preview-access", "preview-secret")
+    samples = (QuotaSample(("powInSumW",), 125), QuotaSample(("cmsBattSoc",), 60))
+    calls = []
+
+    class PreviewClient:
+        def devices(self):
+            return (Device("TEST", "Synthetic station", True),)
+
+        def preview_station(self, serial):
+            calls.append(serial)
+            return samples
+
+    controller.client_factory = lambda loaded: PreviewClient()
+    controller.discover(credentials)
+    wait(qapp, lambda: "api" not in controller._active)
+    completed = []
+    controller.station_preview_ready.connect(lambda token, result, error: completed.append((token, result, error)))
+    assert controller.can_preview_station("TEST", credentials)
+    assert controller.preview_station("preview-1", "TEST", credentials)
+    wait(qapp, lambda: bool(completed))
+    assert completed == [("preview-1", samples, None)]
+    assert calls == ["TEST"]
+    assert controller.telemetry is None and not controller.polling.samples
+
+
+def test_station_preview_rejects_credentials_that_differ_from_discovery(runtime, qapp):
+    controller = runtime.controller
+    controller.client_factory = lambda credentials: type("PreviewClient", (), {
+        "devices": lambda self: (Device("TEST", "Synthetic station", True),)
+    })()
+    controller.discover(Credentials("discovery-access", "discovery-secret"))
+    wait(qapp, lambda: "api" not in controller._active)
+    assert not controller.can_preview_station("TEST", Credentials("other-access", "other-secret"))
+    assert not controller.preview_station("stale", "TEST", Credentials("other-access", "other-secret"))
+
+
+def test_station_preview_queue_cancel_drops_result_before_dispatch(runtime, qapp):
+    controller = runtime.controller
+    credentials = Credentials("queued-access", "queued-secret")
+    previews = []
+
+    class PreviewClient:
+        def devices(self):
+            return (Device("TEST", "Synthetic station", True),)
+
+        def preview_station(self, serial):
+            previews.append(serial)
+            return ()
+
+    controller.client_factory = lambda loaded: PreviewClient()
+    controller.discover(credentials)
+    wait(qapp, lambda: "api" not in controller._active)
+    entered, release = threading.Event(), threading.Event()
+    controller._submit("api", lambda: (entered.set(), release.wait(3)))
+    wait(qapp, entered.is_set)
+    completed = []
+    controller.station_preview_ready.connect(lambda *values: completed.append(values))
+    assert controller.preview_station("queued", "TEST", credentials)
+    controller.cancel_station_preview()
+    release.set()
+    wait(qapp, lambda: "api" not in controller._active)
+    assert not completed and not previews
+
+
+def test_guided_runtime_uses_mapped_subset_and_resets_same_assignment_edits(runtime):
+    from ecoflow_monitor.device_profiles import GUIDED, FieldMapping
+    from ecoflow_monitor.polling import TelemetryPatch
+
+    controller = runtime.controller
+    battery = FieldMapping((("soc",),), ("cmsBattSoc",))
+    settings = replace(controller.settings, serial="TEST", device_profile_assignments=(("TEST", GUIDED),),
+                       guided_device_mappings=(("TEST", (("battery_level", battery),)),))
+    controller.apply_settings(settings)
+    assert controller.polling.verify_any
+    assert controller.polling.available == frozenset({"battery_level"})
+    controller.polling.set_demand({"battery_level"}, {"battery_level"}, controller.clock())
+    now = controller.clock()
+    controller.polling.complete(TelemetryPatch(("battery_level",), (("battery_level", 55),)), time.time(), now)
+    controller.telemetry = controller.polling.snapshot(None, time.time(), now)
+    controller.connection = ConnectionState.LIVE
+    assert controller.fresh
+
+    changed = FieldMapping((("input",),), ("powInSumW",))
+    controller.apply_settings(replace(settings, guided_device_mappings=(("TEST", (("input_power", changed),)),)))
+    assert not controller.polling.samples
+    assert controller.polling.available == frozenset({"input_power"})
 
 
 def test_startup_provider_decline_is_not_retried_automatically(runtime, qapp, monkeypatch):

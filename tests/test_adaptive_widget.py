@@ -315,6 +315,108 @@ def test_visible_readings_fit_and_have_inner_padding(runtime, qapp, size, langua
 
 
 @pytest.mark.design
+@pytest.mark.parametrize("language", ["en", "uk"])
+@pytest.mark.parametrize("scale", [1.0, 1.25, 1.5, 2.0])
+def test_power_value_width_changes_fit_and_return_to_baseline(runtime, qapp, language, scale):
+    controller = runtime.controller
+    controller.apply_settings(replace(controller.settings, language=language))
+    controller.update_widget(enabled=True, scale=scale, small_metrics=METRICS[:3],
+                             large_metrics=METRICS[:3], expanded_metrics=("estimated_runtime",))
+    widget = runtime.widget
+    widget.resize(round(240 * scale), round(56 * scale))
+    wait_until(qapp, lambda: widget.composition.mode == "minimal")
+    widget.reveal_button.setChecked(True)
+    wait_until(qapp, lambda: widget.details.isVisible())
+    geometry = widget.geometry()
+    composition = widget.composition
+    assert composition.visible == METRICS[:3]
+    details_geometry = widget.details.geometry()
+    readings = [widget.readings[key] for key in composition.visible]
+    value_alignment = Qt.AlignmentFlag.AlignHCenter
+    assert all(reading.value.alignment() & value_alignment for reading in readings)
+
+    for watts in (999, 1000, 1850, 10000, 999):
+        controller.telemetry = Telemetry(watts, watts, 72, 1795780800, time.monotonic())
+        controller.connection = ConnectionState.LIVE
+        controller.changed.emit()
+        qapp.processEvents()
+        assert widget.geometry() == geometry
+        assert widget.composition == composition
+        assert widget.details.isVisible()
+        assert widget.details.geometry() == details_geometry
+        for key, reading in zip(composition.visible, readings):
+            full = metric_text(controller, key)
+            assert reading.value.text() in (full, full.split(i18n.t("unit_watt"))[0].strip())
+            assert reading.value.toolTip() == (full if reading.value.text() != full else "")
+            if watts == 999:
+                assert reading.value.text() == full
+            assert widget.rect().contains(reading.geometry())
+            assert reading.rect().contains(reading.value.geometry())
+            assert reading.value.alignment() & value_alignment
+
+    controller.update_widget(opacity=0)
+    qapp.processEvents()
+    assert all(reading.value.alignment() & value_alignment for reading in readings)
+
+
+@pytest.mark.design
+@pytest.mark.parametrize("language", ["en", "uk"])
+def test_tight_power_card_hides_unit_accessibly_and_restores_it(runtime, qapp, language):
+    controller = runtime.controller
+    controller.apply_settings(replace(controller.settings, language=language))
+    controller.update_widget(enabled=True, scale=2.0, small_metrics=METRICS[:3],
+                             large_metrics=METRICS[:3])
+    widget = runtime.widget
+    widget.resize(480, 112)
+    wait_until(qapp, lambda: widget.composition.mode == "minimal")
+    geometry = widget.geometry()
+    composition = widget.composition
+    assert composition.visible == METRICS[:3]
+    controller.telemetry = Telemetry(9876543, 8765432, 72, 1795780800, time.monotonic())
+    controller.connection = ConnectionState.LIVE
+    controller.changed.emit()
+    qapp.processEvents()
+    hidden = []
+    for key in ("input_power", "output_power"):
+        reading = widget.readings[key]
+        complete = metric_text(controller, key)
+        digits = complete.split(i18n.t("unit_watt"))[0].strip()
+        assert reading.value.text() in (complete, digits)
+        if reading.value.text() != complete:
+            hidden.append((key, reading, complete))
+            assert i18n.t("unit_watt") not in reading.value.text()
+            assert reading.value.text() == complete.split(i18n.t("unit_watt"))[0].strip()
+            assert reading.value.toolTip() == complete
+            assert complete in reading.accessibleName()
+    assert hidden
+    assert widget.geometry() == geometry
+    assert widget.composition == composition
+
+    controller.telemetry = Telemetry(999, 999, 72, 1795780800, time.monotonic())
+    controller.changed.emit()
+    qapp.processEvents()
+    assert widget.geometry() == geometry
+    assert widget.composition == composition
+    for _, reading, _ in hidden:
+        assert reading.value.text() == metric_text(controller, reading.key)
+        assert reading.value.toolTip() == ""
+        assert i18n.t("unit_watt") in reading.value.text()
+
+    controller.telemetry = Telemetry(9876543, 8765432, 72, 1795780800, time.monotonic())
+    controller.changed.emit()
+    qapp.processEvents()
+    for _, reading, complete in hidden:
+        assert reading.value.text() == complete.split(i18n.t("unit_watt"))[0].strip()
+
+    widget.resize(720, 112)
+    wait_until(qapp, lambda: widget.composition.mode == "minimal" and
+               all(reading.value.text() == complete for _, reading, complete in hidden))
+    for _, reading, _ in hidden:
+        assert reading.value.text() == metric_text(controller, reading.key)
+        assert reading.value.toolTip() == ""
+
+
+@pytest.mark.design
 @pytest.mark.parametrize("size,language,scale", [((240, 56), "uk", 1), ((520, 350), "en", 1.25)])
 def test_telemetry_updates_keep_adaptive_widget_and_details_readings_stable(runtime, qapp, monkeypatch, size, language, scale):
     controller = runtime.controller

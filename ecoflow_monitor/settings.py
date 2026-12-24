@@ -10,6 +10,7 @@ import uuid
 
 from ecoflow_monitor.integrations import IntegrationDefinition, afterburner_example, hotkey_actions, migrate_afterburner
 from ecoflow_monitor.credential_refs import normalize_secret_reference
+from ecoflow_monitor.device_profiles import GUIDED, QUOTA_ALL, SENSORS, DeviceProfile, FieldMapping, ProfileCatalog
 from ecoflow_monitor.polling import PollingPreferences
 
 
@@ -189,6 +190,21 @@ class AppSettings:
     other_collapsed: bool = False
     telemetry_transport: str = "mqtt_with_https_fallback"
     pause_on_display_off: bool = True
+    guided_device_mappings: tuple[tuple[str, tuple[tuple[str, FieldMapping], ...]], ...] = ()
+
+    def guided_profile(self) -> DeviceProfile | None:
+        if dict(self.device_profile_assignments).get(self.serial) != GUIDED:
+            return None
+        fields = dict(self.guided_device_mappings).get(self.serial)
+        if not fields:
+            return None
+        return DeviceProfile("station", "Guided station setup", 1, "custom", "GET", QUOTA_ALL, fields, source="guided")
+
+    def resolve_device_profile(self, catalog: ProfileCatalog, device=None) -> DeviceProfile | None:
+        reference = dict(self.device_profile_assignments).get(self.serial, "")
+        if reference == GUIDED:
+            return self.guided_profile()
+        return catalog.resolve(reference, device.model_id if device else "", device.name if device else "")
 
     def validate(self) -> None:
         if not isinstance(self.telemetry_export, ExportPreferences):
@@ -208,9 +224,31 @@ class AppSettings:
             if not isinstance(serial, str) or not serial or serial in assigned or not isinstance(reference, str):
                 raise ValueError("device_profile_invalid")
             prefix, separator, identifier = reference.partition(":")
-            if prefix not in {"builtin", "user"} or not separator or not identifier or len(identifier) > 64 or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for char in identifier):
+            if reference != GUIDED and (prefix not in {"builtin", "user"} or not separator or not identifier
+                                        or len(identifier) > 64
+                                        or any(char not in "abcdefghijklmnopqrstuvwxyz0123456789_-" for char in identifier)):
                 raise ValueError("device_profile_invalid")
             assigned.add(serial)
+        if not isinstance(self.guided_device_mappings, tuple):
+            raise ValueError("device_profile_invalid")
+        guided_serials = set()
+        for entry in self.guided_device_mappings:
+            if not isinstance(entry, tuple) or len(entry) != 2:
+                raise ValueError("device_profile_invalid")
+            station, fields = entry
+            if not isinstance(station, str) or not station or station in guided_serials or not isinstance(fields, tuple) or not fields:
+                raise ValueError("device_profile_invalid")
+            guided_serials.add(station)
+            sensors = set()
+            for item in fields:
+                if not isinstance(item, tuple) or len(item) != 2:
+                    raise ValueError("device_profile_invalid")
+                sensor, mapping = item
+                if sensor not in SENSORS or sensor in sensors or not isinstance(mapping, FieldMapping):
+                    raise ValueError("device_profile_invalid")
+                if FieldMapping.from_dict(mapping.to_dict(), sensor, require_quotas=False) != mapping:
+                    raise ValueError("device_profile_invalid")
+                sensors.add(sensor)
         if not isinstance(self.polling, PollingPreferences):
             raise ValueError("polling_interval_error")
         self.polling.validate()
@@ -283,7 +321,11 @@ class AppSettings:
             "workspace": {"main_enabled": self.main_enabled, "main_scale": self.main_scale, "dashboard_geometry": list(self.dashboard_geometry), "main_overlay": asdict(self.main_overlay), "mini_overlay": asdict(self.mini_overlay), "metric_order": list(self.metric_order), "manual_min_retained": self.manual_min_retained, "manual_max_retained": self.manual_max_retained},
             "ecoflow": {"serial": self.serial, "credential_ref": self.credential_ref, "credential_source": self.credential_source,
                         "onepassword": {"access_ref": self.onepassword_access_ref, "secret_ref": self.onepassword_secret_ref, "cache_ttl_seconds": self.onepassword_cache_ttl_seconds},
-                        "device_support": {"custom_enabled": self.custom_device_profiles, "assignments": dict(self.device_profile_assignments)},
+                        "device_support": {"custom_enabled": self.custom_device_profiles, "assignments": dict(self.device_profile_assignments),
+                                           "guided_mappings": {
+                                               serial: {sensor: mapping.to_dict() for sensor, mapping in fields}
+                                               for serial, fields in self.guided_device_mappings
+                                           }},
                         "capacity_wh": self.capacity_wh, "manual_min": self.manual_min, "manual_max": self.manual_max,
                         "polling": asdict(self.polling), "telemetry_transport": self.telemetry_transport},
             "integrations": [module.to_dict() for module in self.integrations],
@@ -325,6 +367,13 @@ class AppSettings:
         if not isinstance(support, dict) or not isinstance(support.get("assignments", {}), dict):
             raise ValueError("device_profile_invalid")
         assignments = tuple(support.get("assignments", {}).items())
+        guided_data = support.get("guided_mappings", {})
+        if not isinstance(guided_data, dict) or any(not isinstance(fields, dict) for fields in guided_data.values()):
+            raise ValueError("device_profile_invalid")
+        guided_mappings = tuple(
+            (station, tuple((sensor, FieldMapping.from_dict(mapping, sensor, require_quotas=False)) for sensor, mapping in fields.items()))
+            for station, fields in guided_data.items()
+        )
         if "device_support" not in eco and eco.get("serial"):
             assignments = ((eco["serial"], "builtin:delta3max"),)
         def boolean(group, key, fallback):
@@ -358,6 +407,7 @@ class AppSettings:
             onepassword_access_ref=string(onepassword, "access_ref"), onepassword_secret_ref=string(onepassword, "secret_ref"),
             onepassword_cache_ttl_seconds=onepassword.get("cache_ttl_seconds", 86400),
             custom_device_profiles=boolean(support, "custom_enabled", False), device_profile_assignments=assignments,
+            guided_device_mappings=guided_mappings,
             capacity_wh=eco.get("capacity_wh", 2048), manual_min=eco.get("manual_min"), manual_max=eco.get("manual_max"),
             integrations=modules, hotkeys=tuple(HotkeyBinding(**binding) for binding in bindings),
             language=string(data, "language", "system"), scale=appearance.get("scale", data.get("ui_scale", 1)),

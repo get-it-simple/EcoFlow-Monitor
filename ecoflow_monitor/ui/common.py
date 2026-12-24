@@ -41,10 +41,13 @@ def duration(hours: float | None) -> str:
     return f"{padding}{whole_hours}:{minutes:02d}"
 
 
+NUMBER_UNIT_SEPARATOR = "\u00a0"
+
+
 def number(value: float | None, unit: str = "") -> str:
     if value is None:
         return "—"
-    return f"{value:.0f}" + ("\u00a0" + unit if unit else "")
+    return f"{value:.0f}" + (NUMBER_UNIT_SEPARATOR + unit if unit else "")
 
 
 def metric_text(controller, key: str) -> str:

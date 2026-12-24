@@ -45,7 +45,7 @@ class SettingsWindow(QDialog):
     preview_changed = Signal(object)
     diagnostics_requested = Signal()
 
-    def __init__(self, controller, parent=None):
+    def __init__(self, controller, parent=None, *, debug: bool = False):
         super().__init__(parent)
         self.setObjectName("settings_dialog")
         self.controller = controller
@@ -68,7 +68,7 @@ class SettingsWindow(QDialog):
         outer.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         self.tabs = QTabWidget()
         outer.addWidget(self.tabs)
-        self._build_connection()
+        self._build_connection(debug=debug)
         integrations = self._tab(t("integrations"), show_title=False)
         self.integrations_section = CollapsibleSection(t("integrations"))
         integrations.addWidget(self.integrations_section)
@@ -134,7 +134,7 @@ class SettingsWindow(QDialog):
         self.tabs.addTab(scroll, title)
         return layout
 
-    def _build_connection(self):
+    def _build_connection(self, *, debug: bool):
         layout = self._tab(t("connection_settings"))
         self.connection_tabs = QTabWidget()
         self.connection_tabs.tabBar().setDrawBase(False)
@@ -198,6 +198,8 @@ class SettingsWindow(QDialog):
         self.discover_button = action(t("load_devices"), self.discover)
         self.devices = QComboBox()
         self.devices.setEditable(True)
+        self.devices.setAccessibleName(t("station_setup_choose_station"))
+        self.devices.lineEdit().setPlaceholderText(t("station_setup_choose_station"))
         form2 = QFormLayout()
         form2.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         device_row = QHBoxLayout()
@@ -209,10 +211,13 @@ class SettingsWindow(QDialog):
         layout.addLayout(device_row)
         layout.addLayout(form2)
         layout.addWidget(hint(t("load_devices_hint")))
-        self.device_profiles = DeviceProfilesPanel(self.controller, self)
+        self.device_profiles = DeviceProfilesPanel(self.controller, self._station_preview_credentials, self, debug=debug)
         layout.addWidget(self.device_profiles)
         self.device_profiles.changed.connect(self._schedule_draft)
+        self.access.textChanged.connect(self.device_profiles.cancel_station_setup)
+        self.secret.textChanged.connect(self.device_profiles.cancel_station_setup)
         self.devices.currentTextChanged.connect(self._selected_device_changed)
+        self.devices.currentIndexChanged.connect(self._selected_device_changed)
         self.finished.connect(self.device_profiles.close_operations)
         self.diagnostics_button = action(t("device_diagnostics_action"), self.diagnostics_requested.emit)
         bodies["connection_diagnostics"].addWidget(self.diagnostics_button)
@@ -351,9 +356,14 @@ class SettingsWindow(QDialog):
             **{name: control.isChecked() for name, control in self.export_switches.items()},
         )
 
+    def _selected_serial(self):
+        index = self.devices.currentIndex()
+        if index >= 0 and self.devices.currentText() == self.devices.itemText(index):
+            return self.devices.currentData() or ""
+        return self.devices.currentText().strip()
+
     def _selected_device_changed(self):
-        serial = self.devices.currentData() if self.devices.currentIndex() >= 0 and self.devices.currentText() == self.devices.itemText(self.devices.currentIndex()) else self.devices.currentText().strip()
-        self.device_profiles.set_serial(serial or "")
+        self.device_profiles.set_serial(self._selected_serial())
 
     def _refresh_log_status(self):
         diagnostics = self.controller.diagnostics
@@ -703,6 +713,7 @@ class SettingsWindow(QDialog):
         self._cancel_scale_preview()
         settings = self.controller.settings
         self._baseline = settings
+        self.devices.lineEdit().setPlaceholderText(t("station_setup_choose_station"))
         self.show_keys.setChecked(False)
         self.onepassword.load(settings)
         self.device_profiles.load(settings)
@@ -814,6 +825,8 @@ class SettingsWindow(QDialog):
     def _credential_source_changed(self):
         self.show_keys.setChecked(False)
         self.manual_credentials.setVisible(not self.onepassword.uses_onepassword)
+        if hasattr(self, "device_profiles"):
+            self.device_profiles.cancel_station_setup()
         self._schedule_draft()
 
     def _show_keys(self, visible):
@@ -822,6 +835,7 @@ class SettingsWindow(QDialog):
         self.secret.setEchoMode(mode)
 
     def _fill_credentials(self, credentials):
+        self.device_profiles.cancel_station_setup()
         self._schedule_draft()
 
     def _credential_busy_changed(self, busy):
@@ -829,6 +843,8 @@ class SettingsWindow(QDialog):
             self.save_button.setEnabled(not busy and self._dirty)
         if hasattr(self, "discover_button"):
             self.discover_button.setEnabled(not busy)
+        if hasattr(self, "device_profiles"):
+            self.device_profiles.cancel_station_setup()
         if not busy and hasattr(self, "error_label"):
             self._draft_timer.stop()
             self._draft_changed()
@@ -844,49 +860,62 @@ class SettingsWindow(QDialog):
         self.access.clear()
         self.secret.clear()
 
-    def discover(self):
-        if self.onepassword.busy:
-            return
+    def _discovery_credentials(self):
+        fields = self.onepassword.settings_fields(viewed=True)
         if self.onepassword.uses_onepassword:
-            try:
-                fields = self.onepassword.settings_fields(viewed=True)
-            except ValueError:
-                self.onepassword.show_status(t("onepassword_reference_error"))
-                return
             if self.controller.settings.credential_source == "1password" and (fields["onepassword_access_ref"], fields["onepassword_secret_ref"]) == (self.controller.settings.onepassword_access_ref, self.controller.settings.onepassword_secret_ref):
-                self.discover_button.setEnabled(False)
-                self.controller.discover()
-                return
+                return None, None
             if self.onepassword.credentials is None:
-                self.onepassword.show_status(t("onepassword_load_first"))
-                return
+                raise CredentialError("onepassword_load_first")
+        return self._entered_credentials(viewed=True), replace(self.controller.settings, **fields)
+
+    def _station_preview_credentials(self):
+        if self.onepassword.busy:
+            return None
         try:
-            credentials = self._entered_credentials(viewed=True)
-        except CredentialError as error:
-            QMessageBox.warning(self, t("error_title"), t(str(error)))
+            return self._discovery_credentials()
+        except (CredentialError, ValueError):
+            return None
+
+    def discover(self):
+        if self.onepassword.busy or self.controller.system_activity.paused:
             return
+        try:
+            credentials, source_settings = self._discovery_credentials()
+        except ValueError:
+            self.onepassword.show_status(t("onepassword_reference_error"))
+            return
+        except CredentialError as error:
+            if self.onepassword.uses_onepassword:
+                self.onepassword.show_status(t(str(error)))
+            else:
+                QMessageBox.warning(self, t("error_title"), t(str(error)))
+            return
+        self.device_profiles.set_devices(())
         self.discover_button.setEnabled(False)
-        self.controller.discover(credentials, replace(self.controller.settings, **self.onepassword.settings_fields(viewed=True)))
+        self.controller.discover(credentials, source_settings)
 
     def _devices(self, devices):
         self.discover_button.setEnabled(not self.onepassword.busy)
         if not devices:
+            self.device_profiles.set_devices(())
             self.onepassword.show_status(t(self.controller.notice or self.controller.connection.value))
             return
-        self.device_profiles.set_devices(devices)
-        selected = self.devices.currentData() or self.controller.settings.serial
-        if self.devices.isEditable() and self.devices.currentIndex() >= 0 and self.devices.currentText() != self.devices.itemText(self.devices.currentIndex()):
-            selected = self.devices.currentText().strip()
-        self.devices.clear()
+        selected = self._selected_serial()
         self._loaded_device_names = {device.serial: device.name for device in devices}
-        for device in devices:
-            self.devices.addItem(device.name, device.serial)
-        index = self.devices.findData(selected)
-        if index >= 0:
+        with QSignalBlocker(self.devices):
+            self.devices.clear()
+            for device in devices:
+                self.devices.addItem(device.name, device.serial)
+            index = self.devices.findData(selected)
+            if index < 0 and selected:
+                self.devices.addItem(self.controller.metadata.name(selected), selected)
+                index = self.devices.count() - 1
+            if index < 0 and len(devices) == 1:
+                index = 0
             self.devices.setCurrentIndex(index)
-        elif selected:
-            self.devices.addItem(self.controller.metadata.name(selected), selected)
-            self.devices.setCurrentIndex(self.devices.count() - 1)
+        self._selected_device_changed()
+        self.device_profiles.set_devices(devices)
 
     def _refresh_telemetry_source(self):
         source = telemetry_source_text(self.controller.telemetry_source)
@@ -911,7 +940,7 @@ class SettingsWindow(QDialog):
 
     def gather(self, validate_paths=True):
         current = self.controller.settings
-        serial = self.devices.currentData() if self.devices.currentIndex() >= 0 and self.devices.currentText() == self.devices.itemText(self.devices.currentIndex()) else self.devices.currentText().strip()
+        serial = self._selected_serial()
         hotkeys = tuple(HotkeyBinding(action_name, editor.combo(), enabled.isChecked()) for action_name, (field, editor, enabled) in self.hotkey_rows.items())
         previous_actions = {binding.action for binding in self._baseline.hotkeys}
         hotkeys = tuple(binding for binding in hotkeys if binding.action in previous_actions or binding.combo or binding.enabled)
@@ -1062,45 +1091,53 @@ class SettingsWindow(QDialog):
             editor.set_validation_error(hotkey_error_text(HotkeyError(matching), self.integrations_editor.modules()) if matching else "")
 
     def sync_runtime_preferences(self, changes):
-        if self._loading or "widget" not in changes:
+        if self._loading or not ({"widget", "animations"} & changes.keys()):
             return
         self._loading = True
         try:
-            current = changes["widget"]
-            fields = changes.get("widget_fields") or tuple(name for name in current.__dataclass_fields__ if getattr(current, name) != getattr(self._baseline.widget, name))
-            if "enabled" in fields:
-                with QSignalBlocker(self.main_enabled):
-                    self.main_enabled.setChecked(current.enabled)
-            baseline_edits = {name: getattr(current, name) for name in fields}
-            for name, control in (("scale", self.main_scale), ("above_taskbar", self.mini_above), ("show_device_name", self.widget_device_name), ("show_connection_status", self.widget_connection_status), ("labels_visible", self.widget_labels), ("values_on_hover", self.widget_values_hover)):
-                if name in fields:
-                    with QSignalBlocker(control):
-                        if name == "scale":
-                            self._held_scales.pop(self.main_scale, None)
-                            self._scale_preview_timers[self.main_scale].stop()
-                            control.setValue(current.scale * 100)
-                        else:
-                            control.setChecked(getattr(current, name))
-            if "dock" in fields:
-                with QSignalBlocker(self.dock):
-                    self.dock.setCurrentIndex(max(0, self.dock.findData(current.dock)))
-            metric_fields = {"small_metrics", "large_metrics", "expanded_metrics", "metric_order"} & set(fields)
-            if metric_fields:
-                draft = replace(self._widget_draft(), **{name: getattr(current, name) for name in metric_fields})
-                self.metrics.load(replace(self.controller.settings, widget=draft))
-            if "overlay" in fields:
-                overlay_fields = changes.get("widget_overlay_fields") or tuple(name for name in current.overlay.__dataclass_fields__ if getattr(current.overlay, name) != getattr(self._baseline.widget.overlay, name))
-                for name, control in self.overlay_fields["main"].items():
-                    if name in overlay_fields:
+            baseline_edits = {}
+            if "animations" in changes:
+                with QSignalBlocker(self.animations):
+                    self.animations.setChecked(changes["animations"])
+                baseline_edits["animations"] = changes["animations"]
+            if "widget" in changes:
+                current = changes["widget"]
+                fields = changes.get("widget_fields") or tuple(name for name in current.__dataclass_fields__ if getattr(current, name) != getattr(self._baseline.widget, name))
+                if "enabled" in fields:
+                    with QSignalBlocker(self.main_enabled):
+                        self.main_enabled.setChecked(current.enabled)
+                widget_edits = {name: getattr(current, name) for name in fields}
+                for name, control in (("scale", self.main_scale), ("above_taskbar", self.mini_above), ("show_device_name", self.widget_device_name), ("show_connection_status", self.widget_connection_status), ("labels_visible", self.widget_labels), ("values_on_hover", self.widget_values_hover)):
+                    if name in fields:
                         with QSignalBlocker(control):
-                            control.setChecked(getattr(current.overlay, name))
-                baseline_edits["overlay"] = replace(self._baseline.widget.overlay, **{name: getattr(current.overlay, name) for name in overlay_fields})
-            if "opacity" in fields:
-                with QSignalBlocker(self.main_alpha):
-                    self.main_alpha.setValue(current.opacity * 100)
-                with QSignalBlocker(self.materials["main"]):
-                    self.materials["main"].setCurrentIndex(0 if current.opacity == 1 else 2 if current.opacity == 0 else 1)
-            self._baseline = replace(self._baseline, widget=replace(self._baseline.widget, **baseline_edits))
+                            if name == "scale":
+                                self._held_scales.pop(self.main_scale, None)
+                                self._scale_preview_timers[self.main_scale].stop()
+                                control.setValue(current.scale * 100)
+                            else:
+                                control.setChecked(getattr(current, name))
+                if "dock" in fields:
+                    with QSignalBlocker(self.dock):
+                        self.dock.setCurrentIndex(max(0, self.dock.findData(current.dock)))
+                metric_fields = {"small_metrics", "large_metrics", "expanded_metrics", "metric_order"} & set(fields)
+                if metric_fields:
+                    draft = replace(self._widget_draft(), **{name: getattr(current, name) for name in metric_fields})
+                    self.metrics.load(replace(self.controller.settings, widget=draft))
+                if "overlay" in fields:
+                    overlay_fields = changes.get("widget_overlay_fields") or tuple(name for name in current.overlay.__dataclass_fields__ if getattr(current.overlay, name) != getattr(self._baseline.widget.overlay, name))
+                    for name, control in self.overlay_fields["main"].items():
+                        if name in overlay_fields:
+                            with QSignalBlocker(control):
+                                control.setChecked(getattr(current.overlay, name))
+                    widget_edits["overlay"] = replace(self._baseline.widget.overlay, **{name: getattr(current.overlay, name) for name in overlay_fields})
+                if "opacity" in fields:
+                    with QSignalBlocker(self.main_alpha):
+                        self.main_alpha.setValue(current.opacity * 100)
+                    with QSignalBlocker(self.materials["main"]):
+                        self.materials["main"].setCurrentIndex(0 if current.opacity == 1 else 2 if current.opacity == 0 else 1)
+                baseline_edits["widget"] = replace(self._baseline.widget, **widget_edits)
+            if baseline_edits:
+                self._baseline = replace(self._baseline, **baseline_edits)
         finally:
             self._loading = False
         self._refresh_appearance_examples()

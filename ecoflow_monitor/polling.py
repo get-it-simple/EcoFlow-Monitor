@@ -108,12 +108,22 @@ class PollingState:
         self.waiting = set()
         self.resumed = set()
         self.verified = False
+        self.available = frozenset(SENSORS)
+        self.verify_any = False
         self.revision = 0
         self.push_active = False
 
     def configure(self, preferences: PollingPreferences) -> None:
         with self._lock:
             self.preferences = preferences
+
+    def set_available(self, sensors) -> None:
+        with self._lock:
+            available = frozenset(sensors) & frozenset(SENSORS)
+            if available == self.available:
+                return
+            self.available = available
+            self.revision += 1
 
     def set_demand(self, visible, required, now: float) -> bool:
         with self._lock:
@@ -138,7 +148,7 @@ class PollingState:
         with self._lock:
             if self.push_active:
                 return frozenset()
-            needed = self.required | (CORE if self.required and not self.verified else frozenset())
+            needed = (self.required | (CORE if self.required and not self.verified else frozenset())) & self.available
             return frozenset(key for key in needed if key not in self.in_flight and
                              now - self.samples.get(key, SensorSample()).attempted_monotonic >=
                              getattr(self.preferences, sensor_group(key)).interval_seconds)
@@ -147,7 +157,7 @@ class PollingState:
         with self._lock:
             keys = self.due(now)
             if keys:
-                keys |= frozenset(key for key in self.supplemental if key not in self.in_flight
+                keys |= frozenset(key for key in self.supplemental & self.available if key not in self.in_flight
                                   and now - self.samples.get(key, SensorSample()).attempted_monotonic
                                   >= getattr(self.preferences, sensor_group(key)).interval_seconds)
             self.in_flight = keys
@@ -163,7 +173,10 @@ class PollingState:
                 old = self.samples.get(key, SensorSample())
                 self.samples[key] = (SensorSample(values[key], utc, now, now, "valid") if key in values else
                                      replace(old, attempted_monotonic=now, status="invalid" if key in patch.invalid else "missing"))
-            self.verified = self.verified or CORE <= values.keys()
+            if self.verify_any:
+                self.verified = self.verified or bool(values.keys() & self.available)
+            else:
+                self.verified = self.verified or CORE <= values.keys()
             self._finish(patch.requested)
 
     def start_push(self) -> None:
@@ -219,7 +232,7 @@ class PollingState:
         with self._lock:
             if self.push_active:
                 return math.inf
-            needed = self.required | (CORE if self.required and not self.verified else frozenset())
+            needed = (self.required | (CORE if self.required and not self.verified else frozenset())) & self.available
             return min((self.samples.get(key, SensorSample()).attempted_monotonic +
                         getattr(self.preferences, sensor_group(key)).interval_seconds for key in needed), default=math.inf)
 
@@ -253,6 +266,10 @@ class PollingState:
     def presentation(self, keys, now: float) -> str:
         with self._lock:
             keys = frozenset(keys)
+            unavailable = keys - self.available
+            keys &= self.available
+            if unavailable:
+                return "missing"
             for key in keys:
                 sample = self.samples.get(key, SensorSample())
                 age = math.inf if sample.received_monotonic is None else now - sample.received_monotonic

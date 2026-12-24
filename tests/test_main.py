@@ -1,5 +1,6 @@
 from importlib import import_module
 import sys
+from unittest.mock import Mock
 
 from PySide6.QtWidgets import QMessageBox
 import pytest
@@ -26,7 +27,8 @@ def test_duplicate_autostart_does_not_activate_existing_window(qapp, monkeypatch
 
 
 @pytest.mark.parametrize("activated,expected", [(True, 0), (False, 1)])
-def test_duplicate_launch_never_initializes_runtime_or_settings(qapp, tmp_path, monkeypatch, activated, expected):
+@pytest.mark.parametrize("debug_args", [[], ["--debug"]])
+def test_duplicate_launch_never_initializes_runtime_or_settings(qapp, tmp_path, monkeypatch, activated, expected, debug_args):
     class Duplicate:
         closed = False
 
@@ -44,7 +46,7 @@ def test_duplicate_launch_never_initializes_runtime_or_settings(qapp, tmp_path, 
     def forbidden(*args, **kwargs):
         pytest.fail("Duplicate launch initialized runtime or accessed default settings")
     settings = tmp_path / "other-folder" / "settings.json"
-    monkeypatch.setattr(sys, "argv", ["ecoflow-monitor", "--settings", str(settings)])
+    monkeypatch.setattr(sys, "argv", ["ecoflow-monitor", "--settings", str(settings), *debug_args])
     monkeypatch.setitem(vars(entry), "InstanceController", lambda: duplicate)
     monkeypatch.setitem(vars(entry), "Application", forbidden)
     monkeypatch.setitem(vars(entry), "default_settings_path", forbidden)
@@ -112,6 +114,21 @@ def test_smoke_entry_uses_temporary_settings_without_main_instance_guard(qapp, m
     assert entry.main() == 0
     assert len(paths) == 1
     assert not paths[0].parent.exists()
+
+
+@pytest.mark.parametrize("arguments,expected_debug", [([], False), (["--debug"], True)])
+def test_debug_argument_is_parsed_and_forwarded(qapp, monkeypatch, tmp_path, arguments, expected_debug):
+    primary = Mock()
+    primary.start.return_value = True
+    application = Mock()
+    monkeypatch.setattr(sys, "argv", ["ecoflow-monitor", "--settings", str(tmp_path / "settings.json"), *arguments])
+    monkeypatch.setitem(vars(entry), "InstanceController", lambda: primary)
+    monkeypatch.setitem(vars(entry), "Application", application)
+    monkeypatch.setitem(vars(entry), "enable_efficiency_mode", lambda: None)
+    monkeypatch.setattr(qapp, "exec", lambda: 0)
+    assert entry.main() == 0
+    assert application.call_count == 1
+    assert application.call_args.kwargs["debug"] is expected_debug
 
 
 @pytest.mark.parametrize("stopped,expected", [(True, 0), (False, 2)])

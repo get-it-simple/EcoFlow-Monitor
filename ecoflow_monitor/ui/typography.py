@@ -5,7 +5,10 @@ from PySide6.QtWidgets import QLabel
 from ecoflow_monitor.ui.tokens import COLORS
 
 
-def draw_outlined(painter, text, font, rect, brush, wrap):
+OUTLINE_INSET = 2
+
+
+def draw_outlined(painter, text, font, rect, brush, wrap, *, center=False):
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     path = QPainterPath()
     layout = QTextLayout(text, font)
@@ -19,14 +22,17 @@ def draw_outlined(painter, text, font, rect, brush, wrap):
         line = layout.createLine()
         if not line.isValid():
             break
-        line.setLineWidth(max(1, rect.width() - 4))
+        line.setLineWidth(max(1, rect.width() - 2 * OUTLINE_INSET))
         lines.append((line, height))
         height += line.height()
     layout.endLayout()
     offset = max(0, (rect.height() - height) / 2)
     for line, position in lines:
         content = text[line.textStart():line.textStart() + line.textLength()]
-        path.addText(QPointF(rect.x() + 2, rect.y() + offset + position + line.ascent()), font, content)
+        x = rect.x() + OUTLINE_INSET
+        if center:
+            x = rect.x() + (rect.width() - line.horizontalAdvance()) / 2
+        path.addText(QPointF(x, rect.y() + offset + position + line.ascent()), font, content)
     pen = QPen(QColor(COLORS["canvas"]), 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
     painter.strokePath(path, pen)
     painter.fillPath(path, brush)
@@ -42,4 +48,5 @@ class ValueLabel(QLabel):
             super().paintEvent(event)
             return
         painter = QPainter(self)
-        draw_outlined(painter, self.text(), self.font(), self.contentsRect(), self.palette().windowText(), self.wordWrap())
+        draw_outlined(painter, self.text(), self.font(), self.contentsRect(), self.palette().windowText(), self.wordWrap(),
+                      center=bool(self.alignment() & Qt.AlignmentFlag.AlignHCenter))
