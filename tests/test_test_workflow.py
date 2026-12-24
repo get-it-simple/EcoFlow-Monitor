@@ -46,7 +46,10 @@ def test_combined_areas_run_shared_files_and_nodes_once():
 
 
 def test_sensor_design_selection_does_not_expand_to_unrelated_design_matrices():
-    assert run_tests.select_targets(["sensors"], design=True) == ["tests/test_polling.py"]
+    assert run_tests.select_targets(["sensors"], design=True) == [
+        "tests/test_polling.py",
+        "tests/test_station_setup_ui.py",
+    ]
 
 
 def test_full_scope_is_explicit_and_conflicting_arguments_fail():
