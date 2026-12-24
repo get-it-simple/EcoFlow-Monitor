@@ -26,7 +26,7 @@ from ecoflow_monitor.ui.confirmations import ConfirmationCoordinator, Confirmati
 
 
 class Application(QObject):
-    def __init__(self, settings_path: Path, native: bool = True, controller: Controller | None = None, diagnostics=None):
+    def __init__(self, settings_path: Path, native: bool = True, controller: Controller | None = None, diagnostics=None, *, debug: bool = False):
         super().__init__()
         self.native = native
         self._startup_pending = False
@@ -49,7 +49,7 @@ class Application(QObject):
         self.widget = AdaptiveWidget(self.controller, self.open_dashboard)
         self.widget.overlay.request = self.set_overlay
         self.main = self.mini = self.widget
-        self.dashboard = Dashboard(self.controller, lambda: self.controller.update_widget(enabled=True))
+        self.dashboard = Dashboard(self.controller, lambda: self.controller.update_widget(enabled=True), debug=debug)
         self.window = self.dashboard
         self.confirmations = ConfirmationCoordinator(self.dashboard, self)
         self.controller.interactions = self.confirmations

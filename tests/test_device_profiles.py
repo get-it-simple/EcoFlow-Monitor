@@ -1,5 +1,6 @@
 from dataclasses import replace
 import json
+import logging
 from pathlib import Path
 import threading
 
@@ -12,13 +13,14 @@ import pytest
 from qt_helpers import wait_until
 
 from ecoflow_monitor import i18n
-from ecoflow_monitor.adapters.ecoflow import Credentials, Device, EcoFlowClient, normalize_partial
+from ecoflow_monitor.adapters.ecoflow import Credentials, Device, EcoFlowClient, EcoFlowError, normalize_partial
 from ecoflow_monitor.adapters.onepassword import OnePasswordError
 from ecoflow_monitor.controller import Controller
-from ecoflow_monitor.device_profiles import BASELINE, CORE, DeviceProfile, ProfileError, baseline_profile, builtin_catalog, load_catalog, parse_catalog, write_example
+from ecoflow_monitor.device_profiles import BASELINE, CORE, GUIDED, QUOTA_ALL, DeviceProfile, FieldMapping, ProfileError, baseline_profile, builtin_catalog, load_catalog, parse_catalog, write_example
 from ecoflow_monitor.domain import ConnectionState
 from ecoflow_monitor.polling import PollingPreferences, PollingState
 from ecoflow_monitor.settings import AppSettings, SettingsStore
+from ecoflow_monitor.station_setup import MAX_PREVIEW_BYTES
 from ecoflow_monitor.ui.monitoring import MonitoringPage
 from ecoflow_monitor.ui.settings_window import SettingsWindow
 from ecoflow_monitor.ui.dashboard import Dashboard
@@ -69,6 +71,126 @@ def test_bundled_catalog_has_only_working_reference_and_eight_unverified_example
     assert all(example["evidence"] == "documentation" for example in catalog.examples)
     incomplete = {example["id"] for example in catalog.examples if not DeviceProfile.from_dict(example, "user").usable}
     assert incomplete == {"deltamax", "river2pro"}
+
+
+def test_guided_settings_round_trip_is_partial_and_station_specific(tmp_path):
+    level = FieldMapping.from_dict({"sources": [["battery", "soc"]], "scale": 0.1}, "battery_level", require_quotas=False)
+    output = FieldMapping.from_dict({"sources": [["ports", 0, "active"]], "boolean": True}, "ac_enabled", require_quotas=False)
+    inherited = dict(baseline_profile().fields)["dc_enabled"]
+    settings = AppSettings(serial="FIRST", device_profile_assignments=(("FIRST", GUIDED), ("SECOND", BASELINE)),
+                           guided_device_mappings=(("FIRST", (("battery_level", level), ("ac_enabled", output),
+                                                               ("dc_enabled", inherited))),))
+    store = SettingsStore(tmp_path / "settings.json")
+    store.save(settings)
+    saved = store.load()
+    assert saved == settings
+    profile = saved.resolve_device_profile(builtin_catalog())
+    assert profile.reference == GUIDED
+    assert profile.usable
+    assert (profile.method, profile.endpoint) == ("GET", QUOTA_ALL)
+    assert output.decode_sample(True, "ac_enabled") == ("valid", True)
+    assert output.decode_sample(1, "ac_enabled") == ("invalid", None)
+    assert level.decode_sample("725", "battery_level") == ("valid", 72.5)
+    assert replace(saved, serial="SECOND").guided_profile() is None
+    assert replace(saved, serial="SECOND").resolve_device_profile(builtin_catalog()) == baseline_profile()
+    assert replace(saved, serial="THIRD").resolve_device_profile(builtin_catalog()) is None
+    with pytest.raises(ProfileError):
+        FieldMapping.from_dict({"sources": ["literal"], "boolean": True}, "ac_enabled")
+
+
+def test_guided_preview_keeps_safe_paths_and_skips_all_payload_channels(caplog):
+    data = {"power.input": 105, "power": {"input": "111.75", "active": True, "ports": [17, "23.5"]},
+            "power.sn": "987654", "credentials": {"nested": {"value": 5555}},
+            "numericEcho": 987654, "anotherEcho": "5555", "sn-987654-value": 13,
+            "safeString": "non-numeric-preview-marker", "ipAddress": [1, 2, 3, 4],
+            "power.987654": 82, "email@example.test": 17, "otherEcho": "00001563",
+            "nonFinite": "Infinity"}
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"code": "0", "data": data})
+
+    client = EcoFlowClient(Credentials("synthetic-access", "00001563"), httpx.MockTransport(handle))
+    client.profile = None
+    client.diagnostic_capture = lambda *args, **kwargs: pytest.fail("Preview entered diagnostic capture")
+    client.raw_telemetry = lambda *args, **kwargs: pytest.fail("Preview entered raw export")
+    with caplog.at_level(logging.DEBUG, logger="ecoflow_monitor"):
+        samples = client.preview_station("TEST-SN")
+    assert [(item.path, item.value) for item in samples] == [
+        (("power.input",), 105), (("power", "input"), "111.75"), (("power", "active"), True),
+        (("power", "ports"), (17, "23.5")), (("power", "ports", 0), 17), (("power", "ports", 1), "23.5"),
+    ]
+    assert [sample.path_label for sample in samples[:2]] == ['["power.input"]', "power.input"]
+    assert samples[-3].value_label == "[17, 23.5]"
+    assert len(requests) == 1
+    request = requests[0]
+    assert (request.method, request.url.path) == ("GET", QUOTA_ALL)
+    assert dict(request.url.params) == {"sn": "TEST-SN"}
+    assert request.headers["sign"]
+    logged = [(record.getMessage(), record.diagnostic_fields) for record in caplog.records if record.name == "ecoflow_monitor"]
+    assert [name for name, _ in logged] == ["api_request_started", "api_request_completed"]
+
+
+@pytest.mark.parametrize("response", [
+    lambda: httpx.Response(302, headers={"Location": "https://example.invalid"}),
+    lambda: httpx.Response(200, content=b"x" * (MAX_PREVIEW_BYTES + 1)),
+    lambda: httpx.Response(200, json={"code": "0", "data": [17]}),
+])
+def test_guided_preview_rejects_unusable_responses_without_followup_requests(response):
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return response()
+
+    client = EcoFlowClient(Credentials("synthetic-access", "synthetic-secret"), httpx.MockTransport(handle))
+    with pytest.raises(EcoFlowError) as caught:
+        client.preview_station("TEST")
+    assert caught.value.state == ConnectionState.API_ERROR
+    assert len(requests) == 1
+
+
+def test_guided_preview_keeps_zero_and_boolean_with_large_arrays_and_private_branches():
+    data = {"cells": [12] * 66, "auth": {"id": 0, "required": False},
+            "deviceInfo": {"input": 0, "active": False, "id": 0}, "x" * 257: 80}
+    client = EcoFlowClient(Credentials("synthetic-access", "synthetic-secret"),
+                           httpx.MockTransport(lambda _: httpx.Response(200, json={"code": 0, "data": data})))
+    samples = {sample.path: sample.value for sample in client.preview_station("TEST")}
+    assert ("cells",) not in samples
+    assert samples[("cells", 63)] == 12
+    assert ("cells", 64) not in samples
+    assert samples[("deviceInfo", "input")] == 0
+    assert samples[("deviceInfo", "active")] is False
+    assert ("deviceInfo", "id") not in samples
+    assert len(samples) == 66
+
+
+def test_guided_runtime_allows_absence_and_updates_only_requested_fields():
+    output = FieldMapping.from_dict({"sources": [["power", "output"]]}, "output_power", require_quotas=False)
+    port = FieldMapping.from_dict({"sources": [["power", "port"]]}, "usb_c1", require_quotas=False)
+    settings = AppSettings(serial="TEST", device_profile_assignments=(("TEST", GUIDED),),
+                           guided_device_mappings=(("TEST", (("output_power", output), ("usb_c1", port))),))
+    payloads = iter(({"power": {"port": 20}}, {"power": {"output": 160, "port": 40}}))
+    exported = []
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        return httpx.Response(200, json={"code": 0, "data": next(payloads)})
+
+    client = EcoFlowClient(Credentials("synthetic-access", "synthetic-secret"), httpx.MockTransport(handle))
+    client.profile = settings.guided_profile()
+    client.catalog = (Device("TEST", "Test station", True),)
+    client.raw_telemetry = lambda payload, _: exported.append(payload)
+    absent = client.read_quotas("TEST", lambda: ("output_power",), verify_model=True)
+    assert absent.values == ()
+    assert absent.missing == ("output_power",)
+    available = client.read_quotas("TEST", lambda: ("usb_c1",), verify_model=True)
+    assert available.requested == ("usb_c1",)
+    assert available.values == (("usb_c1", 40),)
+    assert len(exported) == 2
+    assert [(request.method, request.url.path) for request in requests] == [("GET", QUOTA_ALL)] * 2
 
 
 @pytest.mark.parametrize("name", ["DELTA 3 MAX", "delta 3 Max-1026", "  Delta   3 MAX - 42  "])

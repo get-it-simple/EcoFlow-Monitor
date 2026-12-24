@@ -28,7 +28,7 @@ from ecoflow_monitor.integrations import IntegrationDefinition, IntegrationProfi
 from ecoflow_monitor.integration_state import IntegrationStateStore, ProcessIdentity, command_fingerprint
 from ecoflow_monitor.mqtt_session import MqttAccess, MqttSession
 from ecoflow_monitor.settings import AppSettings, SettingsError, SettingsStore
-from ecoflow_monitor.polling import CORE, DASHBOARD_SENSORS, SENSOR_FIELDS, PollingState, TelemetryPatch, dependencies
+from ecoflow_monitor.polling import CORE, DASHBOARD_SENSORS, SENSOR_FIELDS, SENSORS, PollingState, TelemetryPatch, dependencies
 from ecoflow_monitor.system_activity import ActivityCancelled, SystemActivity
 from ecoflow_monitor.telemetry_export import TelemetryExport
 from ecoflow_monitor.telemetry_values import app_readings, value_dependencies
@@ -132,6 +132,7 @@ class Controller(QObject):
     mqtt_stream_started = Signal(object, float)
     mqtt_readings_ready = Signal(object)
     credential_cache_updated = Signal()
+    station_preview_ready = Signal(object, object, object)
 
     def __init__(self, store: SettingsStore, credential_store=None, integration_adapter=None, client_factory=None, clock=time.monotonic, credential_cache=None, diagnostics: DiagnosticLog | None = None, *, mqtt_stream=stream_telemetry, native_process_events=False, utc=time.time) -> None:
         super().__init__()
@@ -149,6 +150,9 @@ class Controller(QObject):
         self.access_allowed = True
         self.catalog = None
         self._discovery_snapshot = None
+        self._station_preview_token = None
+        self._station_preview_cancelled = None
+        self._station_preview_pending = None
         self._discovery_key = secrets.token_bytes(32)
         self.metadata = DeviceMetadataStore(store.path.with_name("device-metadata.json"))
         self._unsupported_notified = set()
@@ -241,6 +245,7 @@ class Controller(QObject):
         was_paused = self.system_activity.paused
         self.system_activity = activity
         if activity.paused and not was_paused:
+            self.cancel_station_preview()
             self._activity_epoch += 1
             if self.telemetry_export.running:
                 self.telemetry_export.stop()
@@ -300,6 +305,9 @@ class Controller(QObject):
         if self.polling.push_active:
             return self.fresh_for(CORE)
         keys = self.polling.required & CORE
+        if self.polling.verify_any:
+            keys &= self.polling.available
+            return self.fresh_for(keys or self.polling.required & self.polling.available or self.polling.available)
         return self.fresh_for(keys or self.polling.required or CORE)
 
     def fresh_for(self, keys) -> bool:
@@ -525,10 +533,10 @@ class Controller(QObject):
         if self._started and not self._stopped and not self.system_activity.paused and self._timer.remainingTime() != 0:
             self._timer.start(0)
 
-    def _submit(self, kind: str, operation: Callable) -> None:
+    def _submit(self, kind: str, operation: Callable, *, cancelled=None) -> None:
         if self._stopped or self.system_activity.paused or kind in self._active:
             return
-        cancelled = self._credential_cancelled if kind == "api" else self._work_cancelled if kind != "metadata" else None
+        cancelled = cancelled if cancelled is not None else self._credential_cancelled if kind == "api" else self._work_cancelled if kind != "metadata" else None
         task = Task(kind, self._generation, operation, cancelled)
         task.activity_epoch = self._activity_epoch
         task.signals.finished.connect(self._completed, Qt.ConnectionType.QueuedConnection)
@@ -536,6 +544,7 @@ class Controller(QObject):
         self._pool.start(task)
 
     def discover(self, supplied: Credentials | None = None, source_settings=None, *, user_initiated=True) -> None:
+        self.cancel_station_preview()
         if self._stopped or self.system_activity.paused:
             return
         if user_initiated:
@@ -559,6 +568,95 @@ class Controller(QObject):
             devices = self._client(credentials, cancelled, settings).devices()
             return ("devices", devices, supplied is None and settings == self.settings, DiscoverySnapshot(devices, settings, self._discovery_identity(credentials)))
         self._submit("api", operation)
+
+    def can_preview_station(self, serial: str, supplied: Credentials | None = None, source_settings=None) -> bool:
+        settings = source_settings or self.settings
+        snapshot = self._discovery_snapshot
+        if (self._stopped or self.system_activity.paused or not self.access_allowed
+                or not isinstance(serial, str) or not serial or snapshot is None or serial not in {item.serial for item in snapshot.devices}):
+            return False
+        if supplied is not None:
+            identity = self._discovery_identity(supplied)
+            return self._preview_source_matches(settings, snapshot.settings) and hmac.compare_digest(identity, snapshot.credential_identity)
+        return (settings.credential_source == snapshot.settings.credential_source
+                and settings.credential_ref == snapshot.settings.credential_ref
+                and settings.onepassword_access_ref == snapshot.settings.onepassword_access_ref
+                and settings.onepassword_secret_ref == snapshot.settings.onepassword_secret_ref)
+
+    def preview_station(self, token, serial: str, supplied: Credentials | None = None, source_settings=None) -> bool:
+        if self._station_preview_token is not None:
+            return False
+        if not self.can_preview_station(serial, supplied, source_settings):
+            return False
+        settings = source_settings or self.settings
+        snapshot = self._discovery_snapshot
+        if "api" in self._active:
+            self._station_preview_pending = (token, serial, supplied, settings, snapshot)
+            self._station_preview_token = token
+            return True
+        cancelled = threading.Event()
+        self._station_preview_token = token
+        self._station_preview_cancelled = cancelled
+        self._api_mode = "station_preview"
+
+        def operation():
+            credentials = supplied if supplied is not None else self._read_credentials(settings, cancelled)
+            if credentials is None:
+                raise CredentialError("credentials_required")
+            if (not self._preview_source_matches(settings, snapshot.settings)
+                    or not hmac.compare_digest(self._discovery_identity(credentials), snapshot.credential_identity)):
+                raise EcoFlowError(ConnectionState.UNSUPPORTED)
+            if cancelled.is_set():
+                raise ActivityCancelled()
+            client = self._client(credentials, cancelled, settings)
+            samples = client.preview_station(serial)
+            if cancelled.is_set():
+                raise ActivityCancelled()
+            return ("station_preview", token, samples)
+
+        self._submit("api", operation, cancelled=cancelled)
+        task = self._active.get("api")
+        if task is None:
+            self._station_preview_token = None
+            self._station_preview_cancelled = None
+            self.station_preview_ready.emit(token, None, "device_preview_unavailable")
+            return False
+        task.station_preview_token = token
+        self.changed.emit()
+        return True
+
+    @staticmethod
+    def _preview_source_matches(settings, discovered_settings) -> bool:
+        return (settings.credential_source, settings.credential_ref, settings.onepassword_access_ref,
+                settings.onepassword_secret_ref) == (discovered_settings.credential_source, discovered_settings.credential_ref,
+                discovered_settings.onepassword_access_ref, discovered_settings.onepassword_secret_ref)
+
+    def _start_pending_station_preview(self) -> None:
+        pending = self._station_preview_pending
+        if pending is None or "api" in self._active:
+            return
+        self._station_preview_pending = None
+        token, serial, supplied, settings, snapshot = pending
+        valid = (token == self._station_preview_token and snapshot is self._discovery_snapshot
+                 and self._preview_source_matches(settings, snapshot.settings)
+                 and serial in {item.serial for item in snapshot.devices})
+        if valid:
+            self._station_preview_token = None
+            if not self.preview_station(token, serial, supplied, settings):
+                self.station_preview_ready.emit(token, None, "device_preview_unavailable")
+        elif token == self._station_preview_token:
+            self._station_preview_token = None
+            self.station_preview_ready.emit(token, None, "device_preview_unavailable")
+
+    def cancel_station_preview(self) -> None:
+        token = self._station_preview_token
+        if token is None:
+            return
+        if self._station_preview_cancelled is not None:
+            self._station_preview_cancelled.set()
+        self._station_preview_pending = None
+        self._station_preview_token = None
+        self._station_preview_cancelled = None
 
     def refresh(self, *, user_initiated=True) -> None:
         if self._stopped or self.system_activity.paused:
@@ -603,6 +701,7 @@ class Controller(QObject):
         polling = self.polling
         catalog = self.catalog
         profile_catalog = self.profile_catalog
+        self._configure_polling_profile(settings)
         telemetry_epoch = self._telemetry_epoch
         generation = self._generation
 
@@ -650,14 +749,26 @@ class Controller(QObject):
     def _resolve_client_device(client, settings, catalog):
         client.catalog = catalog if catalog is not None else client.devices()
         device = next((item for item in client.catalog if item.serial == settings.serial), None)
-        client.profile = client.profile_catalog.resolve(dict(settings.device_profile_assignments).get(settings.serial, ""),
-                                                        device.model_id if device else "", device.name if device else "")
+        client.profile = settings.resolve_device_profile(client.profile_catalog, device)
         return device
+
+    def _configure_polling_profile(self, settings):
+        profile = settings.guided_profile()
+        self.polling.verify_any = profile is not None and profile.source == "guided"
+        if profile is not None and profile.source == "guided":
+            self.polling.set_available(dict(profile.fields))
+        else:
+            self.polling.set_available(SENSORS)
+
+    def _guided_profile_active(self):
+        return self.settings.guided_profile() is not None
 
     @property
     def telemetry_source(self):
         if self._stopped or self.system_activity.paused or not self.access_allowed or not self.settings.serial or not self.polling.required:
             return ""
+        if self._guided_profile_active():
+            return "https"
         if self.settings.telemetry_transport == "https_only":
             return "https"
         if self._mqtt_session is not None and self._mqtt_session.active:
@@ -667,7 +778,7 @@ class Controller(QObject):
         return "waiting_mqtt" if self._mqtt_session is not None else ""
 
     def _mqtt_probe_deadline(self):
-        if (self.settings.telemetry_transport != "mqtt_with_https_fallback" or self._mqtt_session is not None
+        if (self._guided_profile_active() or self.settings.telemetry_transport != "mqtt_with_https_fallback" or self._mqtt_session is not None
                 or not self.polling.required or self._mqtt_auth_blocked):
             return math.inf
         return max(self._mqtt_retry_at, self._mqtt_certification_retry_at)
@@ -678,7 +789,7 @@ class Controller(QObject):
                 and self._mqtt_renewal_allowed())
 
     def _mqtt_renewal_allowed(self) -> bool:
-        return (self.settings.telemetry_transport == "mqtt_with_https_fallback" and bool(self.settings.serial)
+        return (not self._guided_profile_active() and self.settings.telemetry_transport == "mqtt_with_https_fallback" and bool(self.settings.serial)
                 and self.access_allowed and not self._stopped and not self.system_activity.paused
                 and not self.credential_renewal_required and self.connection not in {ConnectionState.AUTH_ERROR, ConnectionState.UNSUPPORTED}
                 and self.clock() >= self._mqtt_certification_retry_at)
@@ -959,7 +1070,7 @@ class Controller(QObject):
                 snapshot = load_catalog(self.profile_directory, settings.custom_device_profiles)
             client.profile_catalog = snapshot
             device = next((item for item in self.catalog or () if item.serial == settings.serial), None)
-            client.profile = snapshot.resolve(dict(settings.device_profile_assignments).get(settings.serial, ""), device.model_id if device else "", device.name if device else "")
+            client.profile = settings.resolve_device_profile(snapshot, device)
         return client
 
     def _discovery_identity(self, credentials):
@@ -976,10 +1087,13 @@ class Controller(QObject):
 
     @property
     def device_profile(self):
+        guided = self.settings.guided_profile()
+        if guided is not None:
+            return guided
+        device = next((item for item in self.catalog or () if item.serial == self.settings.serial), None)
         if self.profile_catalog is None:
             return None
-        device = next((item for item in self.catalog or () if item.serial == self.settings.serial), None)
-        return self.profile_catalog.resolve(dict(self.settings.device_profile_assignments).get(self.settings.serial, ""), device.model_id if device else "", device.name if device else "")
+        return self.settings.resolve_device_profile(self.profile_catalog, device)
 
     def scan_profiles(self, enabled):
         if self._stopped or self.system_activity.paused or "profiles" in self._active:
@@ -1112,12 +1226,16 @@ class Controller(QObject):
         if previous.pause_on_display_off != settings.pause_on_display_off:
             self.set_system_activity(self._reported_activity)
         profile_preferences_changed = (previous.custom_device_profiles != settings.custom_device_profiles
-                                       or previous.device_profile_assignments != settings.device_profile_assignments)
+                                       or previous.device_profile_assignments != settings.device_profile_assignments
+                                       or previous.guided_device_mappings != settings.guided_device_mappings)
         if profile_catalog is not None:
             self.profile_catalog = profile_catalog
         elif previous.custom_device_profiles != settings.custom_device_profiles:
             self.profile_catalog = None if settings.custom_device_profiles else builtin_catalog()
         profile_changed = profile_preferences_changed or previous_profile_catalog != self.profile_catalog
+        if profile_changed or previous.serial != settings.serial or previous.credential_source != settings.credential_source or previous.credential_ref != settings.credential_ref or previous.onepassword_access_ref != settings.onepassword_access_ref or previous.onepassword_secret_ref != settings.onepassword_secret_ref:
+            self.cancel_station_preview()
+        self._configure_polling_profile(settings)
         self.polling.configure(settings.polling)
         if self.diagnostics is not None:
             self.diagnostics.configure(settings.logging_mode)
@@ -1162,6 +1280,7 @@ class Controller(QObject):
             self.telemetry = None
             self.polling = PollingState(settings.polling)
             self.connection = ConnectionState.CONNECTING if settings.serial else ConnectionState.UNCONFIGURED
+            self._configure_polling_profile(settings)
         if (device_changed or previous.telemetry_export != settings.telemetry_export
                 or previous.telemetry_transport != settings.telemetry_transport):
             self._configure_export(reset=device_changed or previous.telemetry_transport != settings.telemetry_transport)
@@ -1518,6 +1637,7 @@ class Controller(QObject):
         try:
             self._accept_completion(kind, generation, result, error)
         finally:
+            self._continue_api()
             self.wake()
 
     def _accept_completion(self, kind, generation, result, error) -> None:
@@ -1527,6 +1647,26 @@ class Controller(QObject):
             if hasattr(self.integration_adapter, "retain_sessions"):
                 self.integration_adapter.retain_sessions(() if self._stopped else self.settings.integrations)
         if self._stopped:
+            self.task_finished.emit(kind)
+            return
+        preview_token = getattr(task, "station_preview_token", None)
+        if kind == "api" and preview_token is not None:
+            cancelled = task.cancelled is not None and task.cancelled.is_set()
+            current = (preview_token == self._station_preview_token and generation == self._generation
+                       and not cancelled and not self.system_activity.paused)
+            if current:
+                error_key = None
+                samples = result[2] if error is None and isinstance(result, tuple) and len(result) == 3 else None
+                if error is not None:
+                    error_key = error.state.value if isinstance(error, EcoFlowError) else str(error) if isinstance(error, CredentialError) else "device_preview_failed"
+                self._station_preview_token = None
+                self._station_preview_cancelled = None
+                self.station_preview_ready.emit(preview_token, samples, error_key)
+            elif preview_token == self._station_preview_token:
+                self._station_preview_token = None
+                self._station_preview_cancelled = None
+                if not cancelled:
+                    self.station_preview_ready.emit(preview_token, None, "device_preview_unavailable")
             self.task_finished.emit(kind)
             return
         if task is not None and task.integration_history_key is not None:
@@ -1735,6 +1875,9 @@ class Controller(QObject):
     def _continue_api(self):
         if self._stopped or self.system_activity.paused or self._work_cancelled.is_set() or "api" in self._active:
             return
+        self._start_pending_station_preview()
+        if "api" in self._active:
+            return
         if self._mqtt_renew_pending:
             self._mqtt_renew_pending = False
             if self._mqtt_renewal_allowed() and not self._check_credential_expiry():
@@ -1755,12 +1898,14 @@ class Controller(QObject):
             self.refresh(user_initiated=False)
 
     def discard_discovery(self):
+        self.cancel_station_preview()
         self._discovery_snapshot = None
 
     def stop(self) -> None:
         if self._stopped:
             return
         event("application_stopping")
+        self.cancel_station_preview()
         self._stopped = True
         self._prune_integration_history(())
         if self.telemetry_export.running:

@@ -15,10 +15,12 @@ SENSORS = (
     "input_power", "output_power", "battery_level", "minimum_discharge_level", "maximum_charge_level",
     *PORTS, "anderson", "ac_enabled", "dc_enabled", "charging_state", "device_discharge_minutes", "device_charge_minutes",
 )
-READ_OPERATIONS = frozenset({("POST", "/iot-open/sign/device/quota"), ("GET", "/iot-open/sign/device/quota/all")})
+QUOTA_ALL = "/iot-open/sign/device/quota/all"
+READ_OPERATIONS = frozenset({("POST", "/iot-open/sign/device/quota"), ("GET", QUOTA_ALL)})
 MAX_FILE_BYTES = 1024 * 1024
 MAX_FILES = 64
 BASELINE = "builtin:delta3max"
+GUIDED = "guided:station"
 _MISSING = object()
 
 
@@ -57,20 +59,31 @@ class FieldMapping:
     maximum: float | None = None
     enum: tuple[tuple[str, bool | int], ...] = ()
     otherwise: bool | None = None
+    boolean: bool = False
 
     def decode(self, data, sensor):
         raw = [source_value(data, path) for path in self.sources]
         if any(value is _MISSING for value in raw):
             return "missing", None
+        return self._decode_values(raw, sensor)
+
+    def decode_sample(self, value, sensor):
+        return self._decode_values((value,), sensor)
+
+    def _decode_values(self, raw, sensor):
+        if self.boolean:
+            return ("valid", raw[0]) if type(raw[0]) is bool else ("invalid", None)
         if self.enum:
             value = number(raw[0])
             if value is None or value < 0 or not value.is_integer():
                 return "invalid", None
             result = dict(self.enum).get(str(int(value)), self.otherwise)
             return ("valid", result) if result is not None else ("invalid", None)
-        sequence = raw[0] if sensor == "anderson" and isinstance(raw[0], list) and len(raw[0]) <= 64 else raw
-        if sensor == "anderson" and not isinstance(raw[0], list):
-            return "invalid", None
+        sequence = raw
+        if sensor == "anderson":
+            sequence = raw[0]
+            if not isinstance(sequence, (list, tuple)) or len(sequence) > 64:
+                return "invalid", None
         values = [number(item) for item in sequence]
         if any(value is None for value in values):
             return "invalid", None
@@ -86,9 +99,23 @@ class FieldMapping:
             return ("valid", int(result)) if result.is_integer() else ("invalid", None)
         return "valid", result
 
+    def to_dict(self):
+        result = {"sources": [list(path) for path in self.sources], "quotas": list(self.quotas), "scale": self.scale}
+        for key in ("minimum", "maximum", "otherwise"):
+            value = getattr(self, key)
+            if value is not None:
+                result[key] = value
+        if self.enum:
+            result["enum"] = dict(self.enum)
+        if self.boolean:
+            result["boolean"] = True
+        return result
+
     @classmethod
-    def from_dict(cls, data, sensor):
+    def from_dict(cls, data, sensor, *, require_quotas=True):
         allowed = {"sources", "quotas", "scale", "minimum", "maximum", "enum", "otherwise"}
+        if not require_quotas:
+            allowed.add("boolean")
         if not isinstance(data, dict) or set(data) - allowed:
             raise ProfileError("device_profile_invalid")
         sources = data.get("sources")
@@ -101,8 +128,9 @@ class FieldMapping:
                     or any(not (isinstance(part, str) and 0 < len(part) <= 256) and not (type(part) is int and 0 <= part <= 63) for part in path)):
                 raise ProfileError("device_profile_invalid")
             paths.append(tuple(path))
-        quotas = data.get("quotas", [source for source in sources if isinstance(source, str)])
-        if not isinstance(quotas, list) or not 1 <= len(quotas) <= 8 or any(not isinstance(item, str) or not 0 < len(item) <= 256 for item in quotas):
+        quotas = data.get("quotas", [source for source in sources if isinstance(source, str)] if require_quotas else [])
+        if (not isinstance(quotas, list) or not int(require_quotas) <= len(quotas) <= 8
+                or any(not isinstance(item, str) or not 0 < len(item) <= 256 for item in quotas)):
             raise ProfileError("device_profile_invalid")
         scale = data.get("scale", 1)
         minimum, maximum = data.get("minimum"), data.get("maximum")
@@ -114,6 +142,11 @@ class FieldMapping:
             raise ProfileError("device_profile_invalid")
         enum = data.get("enum", {})
         otherwise = data.get("otherwise")
+        boolean = data.get("boolean", False)
+        output_indicator = sensor in {"ac_enabled", "dc_enabled"}
+        if type(boolean) is not bool or boolean and (not output_indicator or enum or len(paths) != 1
+                                                        or scale != 1 or minimum is not None or maximum is not None):
+            raise ProfileError("device_profile_invalid")
         if not isinstance(enum, dict) or len(enum) > 128 or otherwise is not None and type(otherwise) is not bool:
             raise ProfileError("device_profile_invalid")
         if enum and (sensor not in {"ac_enabled", "dc_enabled", "charging_state"} or len(paths) != 1 or scale != 1):
@@ -126,11 +159,11 @@ class FieldMapping:
                     raise ProfileError("device_profile_invalid")
             elif type(value) is not bool:
                 raise ProfileError("device_profile_invalid")
-        if sensor in {"ac_enabled", "dc_enabled"} and not enum or otherwise is not None and not enum:
+        if output_indicator and not (enum or boolean) or otherwise is not None and not enum:
             raise ProfileError("device_profile_invalid")
         if sensor == "anderson" and len(paths) != 1:
             raise ProfileError("device_profile_invalid")
-        return cls(tuple(paths), tuple(quotas), scale, minimum, maximum, tuple(enum.items()), otherwise)
+        return cls(tuple(paths), tuple(quotas), scale, minimum, maximum, tuple(enum.items()), otherwise, boolean)
 
 
 @dataclass(frozen=True)
@@ -153,7 +186,7 @@ class DeviceProfile:
 
     @property
     def usable(self):
-        return CORE <= dict(self.fields).keys()
+        return bool(self.fields) if self.source == "guided" else CORE <= dict(self.fields).keys()
 
     def quotas(self, sensors):
         return tuple(dict.fromkeys(quota for sensor, mapping in self.fields if sensor in sensors for quota in mapping.quotas))
@@ -190,7 +223,7 @@ class DeviceProfile:
             raise ProfileError("device_profile_endpoint_error")
         if not isinstance(fields_data, dict) or not fields_data or set(fields_data) - set(SENSORS):
             raise ProfileError("device_profile_invalid")
-        mappings = tuple((sensor, FieldMapping.from_dict(value, sensor)) for sensor, value in fields_data.items())
+        mappings = tuple((sensor, FieldMapping.from_dict(value, sensor, require_quotas=True)) for sensor, value in fields_data.items())
         model_ids, note = data.get("model_ids", []), data.get("note", "")
         if not isinstance(model_ids, list) or len(model_ids) > 32 or any(not isinstance(value, str) or not 0 < len(value) <= 128 for value in model_ids):
             raise ProfileError("device_profile_invalid")

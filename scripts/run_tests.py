@@ -18,6 +18,8 @@ AREAS = {
     "connection": (
         "tests/test_device_profiles.py",
         "tests/test_connection_session.py",
+        "tests/test_station_setup_flow.py",
+        "tests/test_station_setup_ui.py",
         "tests/test_controller.py",
         "tests/test_polling.py",
         "tests/test_ecoflow.py",
@@ -83,6 +85,7 @@ AREAS = {
 DESIGN_AREAS = {
     "sensors": (
         "tests/test_polling.py",
+        "tests/test_station_setup_ui.py",
     ),
     "credentials": (
         "tests/test_credential_cache.py",

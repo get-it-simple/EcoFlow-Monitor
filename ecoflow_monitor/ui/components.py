@@ -580,8 +580,10 @@ class TitleBar(QWidget):
 
 
 class DesignDialog(QDialog):
-    def __init__(self, parent=None):
+    def __init__(self, parent=None, *, initial_size=None, scroll_content=True):
         super().__init__(parent)
+        self._initial_size = initial_size
+        self._scroll_content = scroll_content
         self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self._framed = False
@@ -615,21 +617,48 @@ class DesignDialog(QDialog):
         self.titlebar.title.setText(self.windowTitle())
         self.titlebar.title.setObjectName("page_title")
         content.addWidget(self.titlebar)
-        scroll = QScrollArea(frame)
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(body)
-        self.content_scroll = scroll
-        content.addWidget(scroll, 1)
+        if self._scroll_content:
+            scroll = QScrollArea(frame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(body)
+            self.content_scroll = scroll
+            content.addWidget(scroll, 1)
+        else:
+            content.addWidget(body, 1)
         if self.footer is not None:
             content.addWidget(self.footer)
         parent = self.parentWidget()
         scale = max(0.5, parent.font().pixelSize() / 14) if parent is not None else 1
+        if self._initial_size is not None and parent is not None and parent.font().pixelSize() <= 0:
+            scale = 1
         self.setStyleSheet(settings_style(scale=scale) + f"QDialog#settings_dialog {{ background: transparent; }} QFrame#dialog_shell {{ background: {COLORS['surface']}; border: 1px solid {COLORS['border']}; border-radius: 20px; }}")
         screen = parent.screen() if parent is not None else self.screen()
-        self.resize((self.size() * scale).boundedTo(screen.availableGeometry().size()))
+        available = screen.availableGeometry()
+        if self._initial_size is None:
+            self.resize((self.size() * scale).boundedTo(available.size()))
+        else:
+            size = self._initial_size * scale
+            bounded = size.boundedTo(available.size())
+            minimum = QSize(
+                min(round(360 * scale), bounded.width(), round(available.width() * 0.8)),
+                min(round(280 * scale), bounded.height(), round(available.height() * 0.8)),
+            )
+            self.setMinimumSize(minimum)
+            self.resize(bounded)
+            if parent is not None:
+                parent_center = parent.window().frameGeometry().center()
+                self.move(
+                    max(available.left(), min(parent_center.x() - self.width() // 2, available.right() - self.width() + 1)),
+                    max(available.top(), min(parent_center.y() - self.height() // 2, available.bottom() - self.height() + 1)),
+                )
         if self.footer is not None:
             self.footer.configure(scale)
         self._focus_binding = FocusBinding(self)
+        if self._initial_size is not None:
+            from ecoflow_monitor.ui.resize import WindowResize
+            self.resize_controls = WindowResize(self)
+            self.resize_controls.scale = scale
+            self.resize_controls.layout()
         install_scrollbars(self)
         if focused is not None:
             focused.setFocus()

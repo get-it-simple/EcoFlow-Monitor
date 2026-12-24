@@ -11,7 +11,37 @@ DELTA MAX and RIVER 2 PRO examples are incomplete: the supplied HTTP documentati
 does not establish every required station-total reading. Main-battery power is
 not substituted for station-total input/output power.
 
-## Adding a profile
+## Guided station setup
+
+In Connection, open Devices, select a station from the discovered account list,
+and open guided setup. Read the station sample, select the readings you want to
+use, and review the converted values. Use the documented units and status codes
+for your station when setting the scale or assigning status meanings. A displayed
+sample helps check an assignment. It does not establish how the station will
+report other operating states.
+
+To try guided setup on a station that already has a working profile, quit EcoFlow
+Monitor from its tray menu, then start it with `python -m ecoflow_monitor --debug`
+or run `.\EcoFlowMonitor.exe --debug` in PowerShell from the executable's folder.
+The flag applies to the new process. Select the station under Connection → Devices
+and choose Set up readings. To return to the previous profile after saving a guided
+mapping, select that profile and save again.
+
+Each read in guided setup makes one signed HTTPS request to the official
+`GET /iot-open/sign/device/quota/all` endpoint. Setup displays eligible numeric
+and boolean values from the response. The sample stays in the setup session and
+is excluded from detailed logs, diagnostic capture, and raw telemetry export.
+An authorized diagnostic run and normal monitoring use their existing logging
+and export settings.
+
+Select Done in guided setup to stage the assignments, then Save in Connection.
+Settings store only the selected field paths and conversion rules for that
+station, alongside its profile choice. Cancel discards staged changes. Mapping
+one field is enough to enable guided monitoring. Readings without a mapping
+or a usable value remain unknown. Only requested readings refresh even though
+the station sends its full response. Guided monitoring uses periodic HTTPS reads.
+
+## Adding a profile file
 
 1. Open Connection, Devices, and expand Device support.
 2. Enable additional device files and accept the responsibility warning.

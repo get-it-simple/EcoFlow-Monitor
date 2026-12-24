@@ -1,6 +1,7 @@
 from dataclasses import asdict, dataclass, field
 import hashlib
 import hmac
+import json
 import math
 import logging
 import secrets
@@ -12,9 +13,10 @@ import httpx
 
 from ecoflow_monitor.domain import ConnectionState, Telemetry
 from ecoflow_monitor.diagnostics import event
-from ecoflow_monitor.device_profiles import CORE, PORTS, SENSORS, DeviceProfile, baseline_profile
+from ecoflow_monitor.device_profiles import CORE, PORTS, QUOTA_ALL, SENSORS, DeviceProfile, baseline_profile
 from ecoflow_monitor.polling import SENSOR_FIELDS, TelemetryPatch
 from ecoflow_monitor.polling import PORT_KEYS as PORT_KEYS
+from ecoflow_monitor.station_setup import MAX_PREVIEW_BYTES, PreviewLimit, QuotaSample, quota_samples
 from ecoflow_monitor.system_activity import ActivityCancelled
 
 
@@ -77,15 +79,15 @@ def metric(value: Any, maximum: float | None = None, signed: bool = False) -> fl
 def normalize_telemetry(data: dict, utc: float, monotonic: float, profile: DeviceProfile | None = None) -> Telemetry:
     profile = profile or baseline_profile()
     patch = normalize_partial(data, SENSORS, profile)
-    if CORE & set(patch.missing):
+    if profile.source != "guided" and CORE & set(patch.missing):
         raise EcoFlowError(ConnectionState.UNSUPPORTED)
-    if CORE & set(patch.invalid):
+    if profile.source != "guided" and CORE & set(patch.invalid):
         raise EcoFlowError(ConnectionState.API_ERROR)
     values = dict(patch.values)
     ports = [(key, values[key]) for key in PORTS if key in values]
     ports.extend((f"anderson_{index + 1}", value) for index, value in enumerate(values.get("anderson", ())))
     snapshot = Telemetry(
-        input_w=values["input_power"], output_w=values["output_power"], soc_pct=values["battery_level"], received_utc=utc,
+        input_w=values.get("input_power"), output_w=values.get("output_power"), soc_pct=values.get("battery_level"), received_utc=utc,
         received_monotonic=monotonic, min_soc=values.get("minimum_discharge_level"),
         max_soc=values.get("maximum_charge_level"), ports=tuple(ports),
         device_discharge_minutes=values.get("device_discharge_minutes"), device_charge_minutes=values.get("device_charge_minutes"),
@@ -126,47 +128,54 @@ class EcoFlowClient:
         self.cancelled = None
         self.profile = baseline_profile()
 
-    def _request(self, method: str, path: str, parameters: dict, *, telemetry=False) -> Any:
+    def _request(self, method: str, path: str, parameters: dict, *, telemetry=False, preview=False) -> Any:
         if self.cancelled is not None and self.cancelled.is_set():
             raise ActivityCancelled()
         operation = uuid.uuid4().hex[:12]
         started = time.monotonic()
         hidden = (self._credentials.access_key, self._credentials.secret_key, str(parameters.get("sn", "")))
         event("api_request_started", operation=operation, method=method, endpoint=path)
-        event("api_request_parameters", level=logging.DEBUG, sensitive=hidden, operation=operation, parameters=parameters)
+        if not preview:
+            event("api_request_parameters", level=logging.DEBUG, sensitive=hidden, operation=operation, parameters=parameters)
         headers = signed_headers(parameters, self._credentials, secrets.randbelow(900000) + 100000, int(time.time() * 1000))
         if method == "POST":
             headers["Content-Type"] = "application/json;charset=UTF-8"
         try:
             with httpx.Client(timeout=10, follow_redirects=False, transport=self._transport) as client:
-                response = client.request(
-                    method, HOST + path, headers=headers,
-                    params=parameters if method == "GET" else None,
-                    json=parameters if method == "POST" else None,
-                )
+                if preview:
+                    headers["Accept-Encoding"] = "identity"
+                    with client.stream(method, HOST + path, headers=headers, params=parameters) as response:
+                        payload = _preview_payload(response, self.cancelled)
+                else:
+                    response = client.request(
+                        method, HOST + path, headers=headers,
+                        params=parameters if method == "GET" else None,
+                        json=parameters if method == "POST" else None,
+                    )
         except httpx.HTTPError as error:
             event("api_transport_failed", level=logging.WARNING, operation=operation, exception_type=type(error).__name__)
-            if self.diagnostic_capture is not None:
+            if not preview and self.diagnostic_capture is not None:
                 self.diagnostic_capture("device_diagnostic_transport_failure", endpoint=path, exception_type=type(error).__name__)
             event("api_request_timing", level=logging.DEBUG, operation=operation,
                   elapsed_ms=round((time.monotonic() - started) * 1000, 2))
             raise EcoFlowError(ConnectionState.API_ERROR) from None
         event("api_request_completed", operation=operation, http_status=response.status_code)
-        try:
-            payload = response.json()
-        except (ValueError, RecursionError):
-            payload = None
+        if not preview:
+            try:
+                payload = response.json()
+            except (ValueError, RecursionError):
+                payload = None
         hidden = (*hidden, headers["sign"], headers["nonce"])
-        if (telemetry and self.raw_telemetry is not None and 200 <= response.status_code < 300
+        if (not preview and telemetry and self.raw_telemetry is not None and 200 <= response.status_code < 300
                 and isinstance(payload, dict) and str(payload.get("code")) == "0"
                 and len(response.content) <= 65536 and (self.cancelled is None or not self.cancelled.is_set())):
             self.raw_telemetry(payload, (self._credentials.access_key, self._credentials.secret_key, headers["sign"], headers["nonce"]))
-        if path != MQTT_CERTIFICATION:
+        if not preview and path != MQTT_CERTIFICATION:
             event("api_response", level=logging.DEBUG, sensitive=hidden, operation=operation,
                   http_status=response.status_code, elapsed_ms=round((time.monotonic() - started) * 1000, 2),
                   body_bytes=len(response.content), retry_after_seconds=metric(response.headers.get("Retry-After")),
                   payload=payload, body_format="json" if payload is not None else "non_json_or_null")
-        if self.diagnostic_capture is not None and path != MQTT_CERTIFICATION:
+        if not preview and self.diagnostic_capture is not None and path != MQTT_CERTIFICATION:
             self.diagnostic_capture("device_diagnostic_response", sensitive=hidden, endpoint=path,
                                     http_status=response.status_code, payload=payload,
                                     body_format="json" if payload is not None else "non_json_or_null")
@@ -177,7 +186,20 @@ class EcoFlowClient:
             raise EcoFlowError(ConnectionState.API_ERROR, delay)
         if not isinstance(payload, dict) or str(payload.get("code")) != "0":
             raise EcoFlowError(ConnectionState.API_ERROR)
-        return payload.get("data")
+        data = payload.get("data")
+        if preview:
+            if self.cancelled is not None and self.cancelled.is_set():
+                raise ActivityCancelled()
+            if not isinstance(data, dict):
+                raise EcoFlowError(ConnectionState.API_ERROR)
+            try:
+                return quota_samples(data, hidden)
+            except (PreviewLimit, RecursionError):
+                raise EcoFlowError(ConnectionState.API_ERROR) from None
+        return data
+
+    def preview_station(self, serial: str) -> tuple[QuotaSample, ...]:
+        return self._request("GET", QUOTA_ALL, {"sn": serial}, preview=True)
 
     def mqtt_certification(self) -> Any:
         return self._request("GET", MQTT_CERTIFICATION, {})
@@ -238,7 +260,8 @@ class EcoFlowClient:
                         patch = normalize_partial(data, SENSORS, self.profile)
                         capture("device_diagnostic_validation", operation=label, missing_fields=list(patch.missing),
                                 invalid_fields=list(patch.invalid), empty=not data)
-                        if not data or patch.invalid or not CORE <= dict(patch.values).keys():
+                        valid = bool(patch.values) if self.profile.source == "guided" else CORE <= dict(patch.values).keys()
+                        if not data or patch.invalid or not valid:
                             failures.append(label)
                 except EcoFlowError as error:
                     failures.append(label)
@@ -265,7 +288,7 @@ class EcoFlowClient:
         if not isinstance(data, dict):
             raise EcoFlowError(ConnectionState.API_ERROR)
         patch = normalize_partial(data, sensors, self.profile)
-        if verify_model:
+        if verify_model and self.profile.source != "guided":
             if CORE & set(patch.missing):
                 raise EcoFlowError(ConnectionState.UNSUPPORTED)
             if not CORE <= dict(patch.values).keys():
@@ -281,3 +304,20 @@ class EcoFlowClient:
         if not device.online and self.catalog is None:
             event("device_unavailable", reason="offline")
             raise EcoFlowError(ConnectionState.DEVICE_OFFLINE)
+
+
+def _preview_payload(response: httpx.Response, cancelled):
+    if not 200 <= response.status_code < 300 or response.headers.get("content-encoding", "identity").casefold() != "identity":
+        return None
+    chunks = (response.content,) if response.is_stream_consumed else response.iter_raw()
+    body = bytearray()
+    for chunk in chunks:
+        if cancelled is not None and cancelled.is_set():
+            raise ActivityCancelled()
+        if len(body) + len(chunk) > MAX_PREVIEW_BYTES:
+            return None
+        body.extend(chunk)
+    try:
+        return json.loads(body)
+    except (ValueError, RecursionError):
+        return None
