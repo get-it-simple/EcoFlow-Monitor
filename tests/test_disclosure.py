@@ -46,37 +46,33 @@ def test_hidden_metric_groups_reject_invalid_choices(visible, hidden):
         AppSettings.from_dict(data)
 
 
-def test_metric_modes_keep_drafts_and_merge_other_preferences(runtime, qapp):
-    controller = runtime.controller
-    dialog = SettingsWindow(controller, runtime.window)
-    try:
-        assert dialog.metrics.modes["battery_level"] == "small"
-        assert dialog.metrics.modes["estimated_runtime"] == "large"
-        dialog.metrics.set_mode("estimated_runtime", "expanded")
-        dialog.metrics.set_mode("output_power", "off")
-        assert controller.settings.widget.expanded_metrics == ()
-        dialog.integrations_section.set_expanded(True)
-        dialog.load_draft()
-        assert dialog.integrations_section.header.isChecked()
-        assert dialog.metrics.modes["estimated_runtime"] == "large"
-        dialog.metrics.set_mode("estimated_runtime", "expanded")
-        dialog.metrics.set_mode("output_power", "off")
-        controller.update_preferences(widget=replace(controller.settings.widget, dock="right"))
-        draft = dialog.gather()
-        assert draft.widget.dock == "right"
-        assert draft.widget.small_metrics == ("battery_level", "input_power")
-        assert draft.widget.expanded_metrics == ("estimated_runtime",)
-        dialog.reject()
-        assert controller.settings.widget.expanded_metrics == ()
-        dialog.save()
-        stored = controller.store.load()
-        assert stored.widget.small_metrics == draft.widget.small_metrics
-        assert stored.widget.expanded_metrics == draft.widget.expanded_metrics
-        dialog.load_draft()
-        assert dialog.metrics.modes["estimated_runtime"] == "expanded"
-    finally:
-        dialog.deleteLater()
-        qapp.processEvents()
+def test_metric_modes_keep_drafts_and_merge_other_preferences(settings_window, qapp):
+    dialog = settings_window
+    controller = dialog.controller
+    assert dialog.metrics.modes["battery_level"] == "small"
+    assert dialog.metrics.modes["estimated_runtime"] == "large"
+    dialog.metrics.set_mode("estimated_runtime", "expanded")
+    dialog.metrics.set_mode("output_power", "off")
+    assert controller.settings.widget.expanded_metrics == ()
+    dialog.integrations_section.set_expanded(True)
+    dialog.load_draft()
+    assert dialog.integrations_section.header.isChecked()
+    assert dialog.metrics.modes["estimated_runtime"] == "large"
+    dialog.metrics.set_mode("estimated_runtime", "expanded")
+    dialog.metrics.set_mode("output_power", "off")
+    controller.update_preferences(widget=replace(controller.settings.widget, dock="right"))
+    draft = dialog.gather()
+    assert draft.widget.dock == "right"
+    assert draft.widget.small_metrics == ("battery_level", "input_power")
+    assert draft.widget.expanded_metrics == ("estimated_runtime",)
+    dialog.reject()
+    assert controller.settings.widget.expanded_metrics == ()
+    dialog.save()
+    stored = controller.store.load()
+    assert stored.widget.small_metrics == draft.widget.small_metrics
+    assert stored.widget.expanded_metrics == draft.widget.expanded_metrics
+    dialog.load_draft()
+    assert dialog.metrics.modes["estimated_runtime"] == "expanded"
 
 
 def test_mini_expansion_updates_values_and_resets_on_reopen(runtime, qapp):
@@ -112,22 +108,18 @@ def test_mini_expansion_updates_values_and_resets_on_reopen(runtime, qapp):
     assert not mini.reveal_button.isEnabled()
 
 
-def test_metric_reordering_keeps_modes_and_group_order(runtime, qapp):
-    dialog = SettingsWindow(runtime.controller, runtime.window)
-    try:
-        dialog.metrics.set_mode("output_power", "expanded")
-        dialog.metrics.set_mode("estimated_runtime", "expanded")
-        assert dialog.metrics.move_before("estimated_runtime", "output_power")
-        assert dialog.metrics.move_before("input_power", "battery_level")
-        qapp.processEvents()
-        assert dialog.metrics.modes["estimated_runtime"] == "expanded"
-        assert dialog.metrics.modes["output_power"] == "expanded"
-        draft = dialog.gather()
-        assert draft.widget.small_metrics == ("input_power", "battery_level")
-        assert draft.widget.expanded_metrics == ("estimated_runtime", "output_power")
-    finally:
-        dialog.deleteLater()
-        qapp.processEvents()
+def test_metric_reordering_keeps_modes_and_group_order(settings_window, qapp):
+    dialog = settings_window
+    dialog.metrics.set_mode("output_power", "expanded")
+    dialog.metrics.set_mode("estimated_runtime", "expanded")
+    assert dialog.metrics.move_before("estimated_runtime", "output_power")
+    assert dialog.metrics.move_before("input_power", "battery_level")
+    qapp.processEvents()
+    assert dialog.metrics.modes["estimated_runtime"] == "expanded"
+    assert dialog.metrics.modes["output_power"] == "expanded"
+    draft = dialog.gather()
+    assert draft.widget.small_metrics == ("input_power", "battery_level")
+    assert draft.widget.expanded_metrics == ("estimated_runtime", "output_power")
 
 
 @pytest.mark.parametrize("language", ["en", "uk"])
@@ -179,7 +171,7 @@ def test_monitor_disclosure_retains_selection_and_resets_on_hide(runtime, qapp):
     assert window.monitoring.msi_section.isHidden()
 
 
-def test_settings_integrations_keep_draft_and_allow_empty_modules(runtime, qapp, monkeypatch):
+def test_settings_integrations_keep_draft_and_allow_empty_modules(settings_window, monkeypatch):
     monkeypatch.setattr("ecoflow_monitor.ui.integrations.confirm", lambda *args: True)
     from ecoflow_monitor.ui.integration_creation import IntegrationCreationDialog
 
@@ -190,31 +182,27 @@ def test_settings_integrations_keep_draft_and_allow_empty_modules(runtime, qapp,
 
     from PySide6.QtWidgets import QDialog
     monkeypatch.setattr(IntegrationCreationDialog, QDialog.exec.__name__, create)
-    dialog = SettingsWindow(runtime.controller, runtime.window)
-    try:
-        dialog.show()
-        dialog.tabs.setCurrentIndex(1)
-        assert dialog.integrations_section.header.isHidden()
-        assert dialog.integrations_editor.isVisible()
-        dialog.integrations_section.set_expanded(True)
-        editor = dialog.integrations_editor
-        editor.label.setText("Draft module")
-        dialog.integrations_section.set_expanded(False)
-        dialog.integrations_section.set_expanded(True)
-        assert editor.label.text() == "Draft module"
-        dialog.tabs.setCurrentIndex(2)
-        dialog.tabs.setCurrentIndex(1)
-        assert editor.isVisible()
-        dialog.hide()
-        dialog.show()
-        assert editor.isVisible()
-        dialog.integrations_section.set_expanded(True)
-        assert editor.label.text() == "Draft module"
-        editor.remove()
-        assert editor.empty_hint.isVisible()
-        editor.add()
-        assert editor.body.isVisible()
-        assert len(editor.modules()) == 1
-    finally:
-        dialog.deleteLater()
-        qapp.processEvents()
+    dialog = settings_window
+    dialog.show()
+    dialog.tabs.setCurrentIndex(1)
+    assert dialog.integrations_section.header.isHidden()
+    assert dialog.integrations_editor.isVisible()
+    dialog.integrations_section.set_expanded(True)
+    editor = dialog.integrations_editor
+    editor.label.setText("Draft module")
+    dialog.integrations_section.set_expanded(False)
+    dialog.integrations_section.set_expanded(True)
+    assert editor.label.text() == "Draft module"
+    dialog.tabs.setCurrentIndex(2)
+    dialog.tabs.setCurrentIndex(1)
+    assert editor.isVisible()
+    dialog.hide()
+    dialog.show()
+    assert editor.isVisible()
+    dialog.integrations_section.set_expanded(True)
+    assert editor.label.text() == "Draft module"
+    editor.remove()
+    assert editor.empty_hint.isVisible()
+    editor.add()
+    assert editor.body.isVisible()
+    assert len(editor.modules()) == 1

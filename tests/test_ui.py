@@ -7,7 +7,7 @@ import time
 from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 import pytest
-from qt_helpers import close_runtime
+from qt_helpers import NoCredentials, close_runtime, flush_deletions
 
 from ecoflow_monitor import i18n
 from ecoflow_monitor.application import Application
@@ -19,11 +19,6 @@ from ecoflow_monitor.ui.appearance_examples import sample_reading
 from ecoflow_monitor.ui.common import duration, metric_text, status_tooltip
 from ecoflow_monitor.ui.common import effective_scale
 from ecoflow_monitor.ui.settings_window import SettingsWindow
-
-
-class NoCredentials:
-    def read(self, reference):
-        raise AssertionError("UI tests must not access credentials")
 
 
 @pytest.mark.parametrize(("hours", "expected"), [
@@ -484,28 +479,31 @@ def test_helper_consent_stays_above_monitor_and_active_settings(runtime, qapp, m
             settings.deleteLater()
 
 
-def test_settings_are_drafts_and_reset_does_not_apply(runtime, qapp):
-    dialog = SettingsWindow(runtime.controller, runtime.window)
+def test_settings_are_drafts_and_reset_does_not_apply(settings_window):
+    dialog = settings_window
+    controller = dialog.controller
     dialog.scale.setValue(150)
     dialog.mini_enabled.setChecked(True)
-    assert runtime.controller.settings.scale == 1
-    assert runtime.controller.settings.widget.enabled is False
+    assert controller.settings.scale == 1
+    assert controller.settings.widget.enabled is False
     dialog.load_draft()
     assert dialog.scale.value() == 100 and dialog.mini_enabled.isChecked() is False
     dialog.reject()
-    dialog.deleteLater()
 
 
-def test_settings_save_merges_background_auto_change(runtime):
-    controller = runtime.controller
+def test_settings_save_merges_background_auto_change(settings_controller, qapp):
+    controller = settings_controller
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True),)))
-    dialog = SettingsWindow(controller, runtime.window)
-    dialog.scale.setValue(150)
-    controller.set_auto("afterburner", False)
-    dialog.save()
-    assert controller.settings.scale == 1.5 and controller.module("afterburner").auto_enabled is False
-    assert controller.store.load().scale == 1.5
-    dialog.deleteLater()
+    dialog = SettingsWindow(controller)
+    try:
+        dialog.scale.setValue(150)
+        controller.set_auto("afterburner", False)
+        dialog.save()
+        assert controller.settings.scale == 1.5 and controller.module("afterburner").auto_enabled is False
+        assert controller.store.load().scale == 1.5
+    finally:
+        dialog.deleteLater()
+        flush_deletions(qapp)
 
 
 def test_msi_enable_reveals_only_draft_controls_until_save(runtime):
