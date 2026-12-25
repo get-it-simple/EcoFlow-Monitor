@@ -24,7 +24,7 @@ from ecoflow_monitor.ui.port_card import PortCard
 
 
 class MonitoringPage(QWidget):
-    def __init__(self, controller, open_mini, parent=None):
+    def __init__(self, controller, open_mini, parent=None, *, show_status=True):
         super().__init__(parent)
         self.controller = controller
         self.hotkey_notice = ""
@@ -38,8 +38,9 @@ class MonitoringPage(QWidget):
         badges = QWidget(self)
         badge_row = QHBoxLayout(badges)
         badge_row.setContentsMargins(0, 0, 0, 0)
-        self.status = StatusBadge(controller, self, retry_credentials=True)
-        badge_row.addWidget(self.status)
+        if show_status:
+            self.status = StatusBadge(controller, self, retry_credentials=True)
+            badge_row.addWidget(self.status)
         self.notifications = NotificationIndicator(self)
         self.notifications.setProperty("icon_button", True)
         badge_row.addWidget(self.notifications)
@@ -157,10 +158,12 @@ class MonitoringPage(QWidget):
                      if telemetry else t("never_updated"))
         self._update_text = f"{self.controller.device_name} · {timestamp}"
         self._source_text = telemetry_source_text(self.controller.telemetry_source, compact=True)
-        self.status.refresh()
+        if hasattr(self, "status"):
+            self.status.refresh()
         self.notifications.refresh(self.controller, self.hotkey_notice)
         for key, reading in self.readings.items():
-            reading.configure(scale, 28 if key == "estimated_runtime" else 36, labels=settings.monitor_labels_visible, hover=settings.monitor_values_on_hover)
+            reading.configure(scale, 28 if key == "estimated_runtime" else 36, labels=settings.monitor_labels_visible,
+                              hover=settings.monitor_values_on_hover, center_value=True)
         for card in self.cards:
             card.motion_radius = RADIUS["card"] * scale
             card.layout().setContentsMargins(*(round(16 * scale),) * 4)

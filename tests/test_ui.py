@@ -357,6 +357,7 @@ def test_settings_sections_expand_without_overlapping_rows(runtime, qapp, langua
     module = replace(controller.settings.integrations[0], enabled=True)
     controller.apply_settings(replace(controller.settings, language=language, scale=scale, integrations=(module,)))
     dialog = runtime.dashboard
+    dialog.load_draft()
     dialog.show()
     dialog.navigation.setCurrentRow(2)
     dialog.appearance_tabs.setCurrentIndex(1)
@@ -372,6 +373,7 @@ def test_settings_sections_expand_without_overlapping_rows(runtime, qapp, langua
     dialog.scale.setValue(125)
     dialog.navigation.setCurrentRow(4)
     section = dialog.hotkey_sections[module.id]
+    assert section.isVisible()
     section.set_expanded(True)
     qapp.processEvents()
     fields = [field for name, (field, _, _) in dialog.hotkey_rows.items() if ":" in name]

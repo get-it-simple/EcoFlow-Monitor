@@ -77,12 +77,12 @@ def test_status_icon_and_tooltip_are_shared_by_both_widgets(runtime, qapp, state
     controller.connection = state
     runtime.window.refresh()
     runtime.mini.refresh()
-    for label in (runtime.window.monitoring.status, runtime.mini.status):
+    for label in (runtime.window.connection_status, runtime.mini.status):
         assert runtime.controller.connection.value != label.text()
         assert label.text() and label.text() != "●"
         assert "\n" in label.toolTip()
         assert label.accessibleName() == label.toolTip()
-    assert runtime.window.monitoring.isAncestorOf(runtime.window.monitoring.status)
+    assert runtime.window.titlebar.isAncestorOf(runtime.window.connection_status)
 
 
 @pytest.mark.design
@@ -92,7 +92,7 @@ def test_status_colors_follow_semantic_roles(runtime, state, color):
     runtime.controller.connection = state
     runtime.window.refresh()
     runtime.mini.refresh()
-    assert color in runtime.window.monitoring.status.styleSheet()
+    assert color in runtime.window.connection_status.styleSheet()
     assert color in runtime.mini.status.styleSheet()
 
 

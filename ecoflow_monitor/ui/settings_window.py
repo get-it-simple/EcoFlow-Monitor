@@ -117,13 +117,15 @@ class SettingsWindow(QDialog):
         self._refresh_log_status()
         install_scrollbars(self)
 
-    def _tab(self, title: str, show_title=True):
+    def _tab(self, title: str, show_title=True, *, reserve_vertical_scrollbar=False):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        if reserve_vertical_scrollbar:
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         scroll.setWidget(body)
         layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(24)
@@ -644,7 +646,7 @@ class SettingsWindow(QDialog):
         self.metrics.move_selected(direction)
 
     def _build_hotkeys(self):
-        layout = self._tab(t("hotkeys_settings"))
+        layout = self._tab(t("hotkeys_settings"), reserve_vertical_scrollbar=True)
         layout.addWidget(hint(t("hotkey_hint")))
         layout.setSpacing(32)
         self.hotkey_body = QWidget()

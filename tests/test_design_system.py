@@ -13,6 +13,7 @@ from ecoflow_monitor.controller import Controller
 from ecoflow_monitor.domain import ConnectionState, Telemetry
 from ecoflow_monitor.settings import AppSettings, METRICS, OverlayPreferences, SettingsStore
 from ecoflow_monitor.ui.common import metric_text
+from ecoflow_monitor.ui.components import StatusBadge
 from ecoflow_monitor.ui.hotkey_editor import HotkeyComboEditor
 from ecoflow_monitor.ui.tokens import COLORS
 from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction
@@ -94,7 +95,7 @@ def test_dashboard_summary_order_and_opacity_follow_draft_and_save(runtime):
     assert stored.widget == baseline.widget
 
 
-def test_dashboard_summary_shows_telemetry_outside_monitoring_and_localized_timestamp(runtime, monkeypatch):
+def test_dashboard_keeps_one_titlebar_status_on_every_page(runtime, monkeypatch):
     runtime.open_dashboard()
     dashboard, controller = runtime.dashboard, runtime.controller
     controller.apply_settings(replace(controller.settings, language="uk"))
@@ -104,18 +105,36 @@ def test_dashboard_summary_shows_telemetry_outside_monitoring_and_localized_time
     controller.changed.emit()
 
     assert dashboard.summary.isHidden()
-    for index in range(1, dashboard.tabs.count()):
+    for index in range(dashboard.tabs.count()):
         dashboard.navigation.setCurrentRow(index)
-        assert dashboard.summary.isVisible()
-        assert dashboard.summary.readings["input_power"].value.text() == "0\u00a0Вт"
-        assert dashboard.summary.readings["battery_level"].value.text() == "72\u00a0%"
-        tooltip = dashboard.summary.status.toolTip()
+        visible_statuses = [status for status in dashboard.findChildren(StatusBadge) if status.isVisible()]
+        assert visible_statuses == [dashboard.connection_status]
+        assert dashboard.connection_status.parentWidget() is dashboard.titlebar
+        assert dashboard.connection_status.isVisible()
+        assert dashboard.connection_status.x() > dashboard.brand.x() + dashboard.brand.width()
+        assert dashboard.summary.isVisible() is (index > 0)
+        if index > 0:
+            assert dashboard.summary.readings["input_power"].value.text() == "0\u00a0Вт"
+            assert dashboard.summary.readings["battery_level"].value.text() == "72\u00a0%"
+        tooltip = dashboard.connection_status.toolTip()
         assert i18n.t("telemetry_active_fallback") in tooltip
         timestamp = tooltip.splitlines()[1].split(": ", 1)[-1]
         assert "?" not in timestamp
         assert timestamp[-6] in "+-" and timestamp[-3] == ":"
     dashboard.navigation.setCurrentRow(0)
     assert dashboard.summary.isHidden()
+
+
+@pytest.mark.design
+@pytest.mark.parametrize("opacity", [0, 50, 100])
+def test_monitoring_primary_readings_are_centered(runtime, opacity):
+    runtime.controller.update_preferences(dashboard_opacity=opacity / 100)
+    runtime.open_dashboard()
+    assert len(runtime.dashboard.monitoring.readings) == 4
+    assert all(
+        reading.value.alignment() & Qt.AlignmentFlag.AlignHCenter
+        for reading in runtime.dashboard.monitoring.readings.values()
+    )
 
 
 @pytest.mark.design
@@ -140,6 +159,7 @@ def test_dashboard_summary_readings_keep_their_slots_as_telemetry_changes(runtim
         return summary.mapTo(dashboard, QPoint()), readings
 
     baseline = slots()
+    assert all(reading.value.alignment() & Qt.AlignmentFlag.AlignHCenter for reading in summary.readings.values())
     assert summary.readings["input_power"].loader.isVisible()
     for watts, source, state in [(0, "mqtt", ConnectionState.LIVE), (1850, "https_fallback", ConnectionState.LIVE),
                                  (85, "https", ConnectionState.STALE)]:
@@ -227,7 +247,7 @@ def test_dashboard_shell_alpha_preserves_control_surfaces(runtime, qapp, languag
 
 
 @pytest.mark.design
-def test_dashboard_summary_compacts_then_restores_full_status(runtime, qapp, monkeypatch):
+def test_dashboard_keeps_status_beside_title_and_wraps_readings_independently(runtime, qapp, monkeypatch):
     runtime.open_dashboard()
     dashboard = runtime.dashboard
     runtime.controller.telemetry = Telemetry(0, 185, 72, 1795780800, time.monotonic())
@@ -237,36 +257,33 @@ def test_dashboard_summary_compacts_then_restores_full_status(runtime, qapp, mon
     dashboard.navigation.setCurrentRow(4)
     dashboard.setMinimumWidth(0)
     summary = dashboard.summary
-    title_margins = dashboard.titlebar.layout().contentsMargins()
-    shell_margins = dashboard.shell.layout().contentsMargins()
-    insets = title_margins.left() + title_margins.right() + shell_margins.left() + shell_margins.right()
-    wrapped_width = insets + summary.reading_width() + summary.status.full_size_hint().width()
-    dashboard.resize(wrapped_width - 1, 600)
-    qapp.processEvents()
-    assert summary.status.indicator_only
-    dashboard.resize(wrapped_width, 600)
-    qapp.processEvents()
-    assert summary.parentWidget() is dashboard.shell
-    assert not summary.status.indicator_only, (dashboard.width(), wrapped_width, summary.reading_width(),
-                                                summary.status.full_size_hint().width(), summary.status.display_text())
-    assert "MQTT" in summary.status.text()
-    source = "https_fallback"
-    runtime.controller.changed.emit()
-    assert i18n.t("telemetry_active_fallback") in summary.status.accessibleName()
-    for width in range(wrapped_width, 800, 10):
-        dashboard.resize(width, 650)
+    status = dashboard.connection_status
+    assert status.center_content
+    compact_inline = False
+    wrapped_with_full_status = False
+    for width in range(460, 1051, 10):
+        dashboard.resize(width, 600)
         qapp.processEvents()
-        if summary.status.indicator_only and summary.parentWidget() is dashboard.titlebar:
-            break
-    else:
-        pytest.fail("The inline title bar never showed a compact connection indicator")
+        assert status.parentWidget() is dashboard.titlebar
+        if status.indicator_only and summary.parentWidget() is dashboard.titlebar:
+            compact_inline = True
+        if not status.indicator_only and summary.parentWidget() is dashboard.shell:
+            wrapped_with_full_status = True
+    assert compact_inline
+    assert wrapped_with_full_status
     dashboard.resize(1050, 720)
     qapp.processEvents()
-    assert not summary.status.indicator_only
-    assert i18n.t("telemetry_fallback_short") in summary.status.text()
-    assert dashboard.titlebar.rect().contains(summary.geometry())
-    assert summary.status.width() == summary.status.full_size_hint().width()
-    assert dashboard.close_button.x() - summary.geometry().right() >= 24
+    assert not status.indicator_only
+    assert summary.parentWidget() is dashboard.titlebar
+    assert "MQTT" in status.text()
+    source = "https_fallback"
+    runtime.controller.changed.emit()
+    assert i18n.t("telemetry_active_fallback") in status.accessibleName()
+    assert i18n.t("telemetry_fallback_short") in status.text()
+    assert dashboard.titlebar.rect().contains(status.geometry())
+    assert status.width() == status.full_size_hint().width()
+    assert status.x() > dashboard.brand.x() + dashboard.brand.width()
+    assert dashboard.close_button.x() > status.x() + status.width()
 
 
 @pytest.mark.design
@@ -281,9 +298,14 @@ def test_dashboard_summary_and_appearance_examples_fit_at_scale(runtime, qapp, l
     qapp.processEvents()
     summary = dashboard.summary
     assert summary.parentWidget().rect().contains(summary.geometry())
-    items = [*(reading.geometry() for reading in summary.readings.values()), summary.status.geometry()]
+    items = [reading.geometry() for reading in summary.readings.values()]
     assert all(summary.rect().contains(rect) for rect in items)
     assert all(not rect.intersects(other) for index, rect in enumerate(items) for other in items[index + 1:])
+    assert all(reading.value.alignment() & Qt.AlignmentFlag.AlignHCenter for reading in summary.readings.values())
+    assert dashboard.titlebar.rect().contains(dashboard.connection_status.geometry())
+    if summary.parentWidget() is dashboard.titlebar:
+        assert dashboard.titlebar.rect().contains(summary.geometry())
+        assert not summary.geometry().intersects(dashboard.connection_status.geometry())
     sample = dashboard.appearance_examples["dashboard_opacity"]
     assert sample.isVisible()
     assert sample.rect().contains(sample.sample.geometry())
