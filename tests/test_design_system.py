@@ -126,15 +126,47 @@ def test_dashboard_keeps_one_titlebar_status_on_every_page(runtime, monkeypatch)
 
 
 @pytest.mark.design
-@pytest.mark.parametrize("opacity", [0, 50, 100])
-def test_monitoring_primary_readings_are_centered(runtime, opacity):
+@pytest.mark.parametrize("opacity", [0, 50, 100], ids=["0", "50", "100"])
+def test_monitoring_primary_readings_start_at_card_content_inset(runtime, opacity):
     runtime.controller.update_preferences(dashboard_opacity=opacity / 100)
     runtime.open_dashboard()
     assert len(runtime.dashboard.monitoring.readings) == 4
     assert all(
-        reading.value.alignment() & Qt.AlignmentFlag.AlignHCenter
+        reading.value.alignment() & Qt.AlignmentFlag.AlignLeft
         for reading in runtime.dashboard.monitoring.readings.values()
     )
+
+
+@pytest.mark.design
+@pytest.mark.parametrize("language,scale,width", [("en", 1, 1050), ("uk", 1.5, 640)],
+                         ids=["en-100%-wide", "uk-150%-narrow"])
+def test_monitoring_infinity_contour_starts_at_value_content_inset(runtime, qapp, language, scale, width):
+    controller = runtime.controller
+    controller.apply_settings(replace(controller.settings, language=language, scale=scale))
+    controller.connection = ConnectionState.LIVE
+    controller.telemetry = Telemetry(700, 700, 72, time.time(), controller.clock(), 20, 80,
+                                     ports=(("ac_input", 700),))
+    runtime.open_dashboard()
+    dashboard = runtime.dashboard
+    dashboard.setMinimumWidth(0)
+    dashboard.resize(width, 760)
+    dashboard.monitoring.reflow()
+    qapp.processEvents()
+
+    reading = dashboard.monitoring.readings["estimated_runtime"]
+    indicator = reading.infinity
+    assert controller.remaining_presentation.mode == "infinity"
+    assert indicator.isVisible()
+    assert indicator.outline.elementCount() > 0
+    path_bounds = indicator.outline.boundingRect()
+    stroke = max(2, indicator.path_height / 8)
+    painted_bounds = path_bounds.adjusted(-((stroke + 4) / 2), -((stroke + 4) / 2),
+                                          (stroke + 4) / 2, (stroke + 4) / 2)
+    value_bounds = reading.value.contentsRect()
+    contour_left = indicator.mapTo(reading, painted_bounds.topLeft().toPoint()).x()
+    content_left = reading.value.mapTo(reading, value_bounds.topLeft()).x()
+    assert abs(contour_left - content_left) <= 2
+    assert indicator.rect().contains(painted_bounds.toAlignedRect())
 
 
 @pytest.mark.design

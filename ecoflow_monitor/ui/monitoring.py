@@ -58,6 +58,8 @@ class MonitoringPage(QWidget):
             box = QVBoxLayout(card)
             box.setContentsMargins(16, 16, 16, 16)
             reading = MetricReading(controller, key, card)
+            if reading.infinity is not None:
+                reading.infinity.set_centered(False)
             reading.channel = None
             box.addWidget(reading)
             self.readings[key] = reading
@@ -163,7 +165,7 @@ class MonitoringPage(QWidget):
         self.notifications.refresh(self.controller, self.hotkey_notice)
         for key, reading in self.readings.items():
             reading.configure(scale, 28 if key == "estimated_runtime" else 36, labels=settings.monitor_labels_visible,
-                              hover=settings.monitor_values_on_hover, center_value=True)
+                              hover=settings.monitor_values_on_hover)
         for card in self.cards:
             card.motion_radius = RADIUS["card"] * scale
             card.layout().setContentsMargins(*(round(16 * scale),) * 4)
