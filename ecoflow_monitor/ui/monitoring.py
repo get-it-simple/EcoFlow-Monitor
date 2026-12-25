@@ -24,7 +24,7 @@ from ecoflow_monitor.ui.port_card import PortCard
 
 
 class MonitoringPage(QWidget):
-    def __init__(self, controller, open_mini, parent=None):
+    def __init__(self, controller, open_mini, parent=None, *, show_status=True):
         super().__init__(parent)
         self.controller = controller
         self.hotkey_notice = ""
@@ -38,8 +38,9 @@ class MonitoringPage(QWidget):
         badges = QWidget(self)
         badge_row = QHBoxLayout(badges)
         badge_row.setContentsMargins(0, 0, 0, 0)
-        self.status = StatusBadge(controller, self, retry_credentials=True)
-        badge_row.addWidget(self.status)
+        if show_status:
+            self.status = StatusBadge(controller, self, retry_credentials=True)
+            badge_row.addWidget(self.status)
         self.notifications = NotificationIndicator(self)
         self.notifications.setProperty("icon_button", True)
         badge_row.addWidget(self.notifications)
@@ -57,6 +58,8 @@ class MonitoringPage(QWidget):
             box = QVBoxLayout(card)
             box.setContentsMargins(16, 16, 16, 16)
             reading = MetricReading(controller, key, card)
+            if reading.infinity is not None:
+                reading.infinity.set_centered(False)
             reading.channel = None
             box.addWidget(reading)
             self.readings[key] = reading
@@ -110,7 +113,7 @@ class MonitoringPage(QWidget):
         self.open_mini_button = action(t("open_mini_widget"), open_mini)
         bottom.addWidget(self.open_mini_button)
         self.box.addLayout(bottom)
-        self.msi_section = CollapsibleSection(t("integrations"), self)
+        self.integration_section = CollapsibleSection(t("integrations"), self)
         self.integration_selector = QComboBox()
         self.integration_selector.setAccessibleName(t("integrations"))
         self.integration_selector.currentIndexChanged.connect(self.refresh_integrations)
@@ -123,12 +126,12 @@ class MonitoringPage(QWidget):
         self.history_button.setIcon(QIcon(icon_path("message_history")))
         self.history_button.clicked.connect(self.open_integration_history)
         integration_row.addWidget(self.history_button)
-        self.msi_section.content.addLayout(integration_row)
+        self.integration_section.content.addLayout(integration_row)
         self.history_dialog: IntegrationHistoryWindow | None = None
         controller.integration_history_changed.connect(self.refresh_integration_history)
         self.auto_toggle = Switch(t("automatic_mode"))
         self.auto_toggle.toggled.connect(self.set_auto)
-        self.msi_section.content.addWidget(SettingRow(t("automatic_mode"), self.auto_toggle))
+        self.integration_section.content.addWidget(SettingRow(t("automatic_mode"), self.auto_toggle))
         profile_row = QHBoxLayout()
         self.profile_choice = QComboBox()
         self.profile_choice.setAccessibleName(t("integration_profiles"))
@@ -136,8 +139,8 @@ class MonitoringPage(QWidget):
         profile_row.addWidget(self.profile_choice, 1)
         self.apply_profile = action(t("integration_apply"), self.request_profile)
         profile_row.addWidget(self.apply_profile)
-        self.msi_section.content.addLayout(profile_row)
-        self.box.addWidget(self.msi_section)
+        self.integration_section.content.addLayout(profile_row)
+        self.box.addWidget(self.integration_section)
         self.box.addStretch()
         self._columns = None
         self._reflow_timer = QTimer(self)
@@ -157,10 +160,12 @@ class MonitoringPage(QWidget):
                      if telemetry else t("never_updated"))
         self._update_text = f"{self.controller.device_name} · {timestamp}"
         self._source_text = telemetry_source_text(self.controller.telemetry_source, compact=True)
-        self.status.refresh()
+        if hasattr(self, "status"):
+            self.status.refresh()
         self.notifications.refresh(self.controller, self.hotkey_notice)
         for key, reading in self.readings.items():
-            reading.configure(scale, 28 if key == "estimated_runtime" else 36, labels=settings.monitor_labels_visible, hover=settings.monitor_values_on_hover)
+            reading.configure(scale, 28 if key == "estimated_runtime" else 36, labels=settings.monitor_labels_visible,
+                              hover=settings.monitor_values_on_hover)
         for card in self.cards:
             card.motion_radius = RADIUS["card"] * scale
             card.layout().setContentsMargins(*(round(16 * scale),) * 4)
@@ -322,7 +327,7 @@ class MonitoringPage(QWidget):
 
     def refresh_integrations(self):
         modules = tuple(module for module in self.controller.settings.integrations if module.enabled)
-        self.msi_section.setVisible(bool(modules))
+        self.integration_section.setVisible(bool(modules))
         choices = tuple((module.id, module.label) for module in modules)
         existing = tuple((self.integration_selector.itemData(index), self.integration_selector.itemText(index)) for index in range(self.integration_selector.count()))
         if choices != existing:

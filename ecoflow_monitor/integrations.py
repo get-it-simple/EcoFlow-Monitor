@@ -1,8 +1,7 @@
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 import json
 import math
 import re
-from importlib.resources import files
 
 from ecoflow_monitor.domain import AutomationRule, Telemetry, select_rule
 from ecoflow_monitor.telemetry_values import VALUE_UNITS
@@ -155,7 +154,7 @@ class IntegrationDefinition:
 
     def validate(self) -> None:
         identity(self.id)
-        if self.driver not in {"cli", "afterburner"}:
+        if self.driver != "cli":
             raise ValueError("Unknown integration driver")
         if any(type(value) is not bool for value in (self.enabled, self.auto_enabled, self.allow_launch)):
             raise ValueError("Invalid integration switch")
@@ -172,7 +171,6 @@ class IntegrationDefinition:
                 raise ValueError("Invalid CLI arguments")
             commands[command.id] = command
         profile_ids = set()
-        slots = set()
         for profile in self.profiles:
             identity(profile.id)
             if profile.id in profile_ids or not isinstance(profile.label, str) or not profile.label.strip():
@@ -182,22 +180,14 @@ class IntegrationDefinition:
                 raise ValueError("Invalid profile technical details")
             if profile.power_pct is not None and (type(profile.power_pct) not in (int, float) or not math.isfinite(profile.power_pct) or not 1 <= profile.power_pct <= 200):
                 raise ValueError("Invalid descriptive power")
-            if self.driver == "afterburner":
-                if type(profile.slot) is not int or profile.slot not in range(1, 6) or profile.slot in slots:
-                    raise ValueError("Invalid Afterburner slot")
-                slots.add(profile.slot)
             for reaction in (profile.activation, profile.deactivation):
                 if type(reaction.enabled) is not bool:
                     raise ValueError("Invalid reaction switch")
                 for template in reaction.commands:
-                    tokens = template_tokens(template, app_values=self.driver == "cli")
+                    tokens = template_tokens(template, app_values=True)
                     for token in tokens[1:]:
                         if token.startswith("{cli:") and token[5:-1] not in commands:
                             raise ValueError("Missing CLI mapping")
-                    if self.driver == "afterburner":
-                        args = self.expand(template, "app")[1:]
-                        if len(args) != 1 or args[0] not in {f"-profile{slot}" for slot in range(1, 6)}:
-                            raise ValueError("Afterburner supports saved slots only")
         ids = set()
         for rules, application in ((self.application_rules, True), (self.system_rules, False)):
             if application and rules and "application" not in self.conditions:
@@ -211,8 +201,6 @@ class IntegrationDefinition:
                     raise ValueError("Input condition unavailable")
                 if (rule.min_soc is not None or rule.max_soc is not None) and "soc" not in self.conditions:
                     raise ValueError("SOC condition unavailable")
-        if self.driver == "afterburner" and self.allow_launch:
-            raise ValueError("Afterburner must already be running")
 
     def app_value_keys(self) -> frozenset[str]:
         return reaction_value_keys(*(reaction for profile in self.profiles for reaction in (profile.activation, profile.deactivation)))
@@ -220,7 +208,7 @@ class IntegrationDefinition:
     def expand(self, template: str, executable: str, *, values=None, preview=False) -> tuple[str, ...]:
         mapping = {command.id: command.arguments for command in self.mapping}
         args = [executable]
-        for token in template_tokens(template, app_values=self.driver == "cli")[1:]:
+        for token in template_tokens(template, app_values=True)[1:]:
             if token.startswith("{cli:"):
                 try:
                     args.extend(mapping[token[5:-1]])
@@ -268,35 +256,6 @@ class IntegrationDefinition:
         module = cls(**values)
         module.validate()
         return module
-
-
-def afterburner_example() -> IntegrationDefinition:
-    resource = files("ecoflow_monitor.integration_examples").joinpath("afterburner.json")
-    return IntegrationDefinition.from_dict(json.loads(resource.read_text(encoding="utf-8")))
-
-
-def migrate_afterburner(msi: dict, automation: dict) -> IntegrationDefinition:
-    example = afterburner_example()
-    legacy_profiles = msi.get("profiles", ())
-    if "profiles" in msi and (len(legacy_profiles) != 5 or any(type(item["slot"]) is not int or not isinstance(item.get("label", ""), str) for item in legacy_profiles)):
-        raise ValueError("Invalid legacy profiles")
-    descriptions = {item["slot"]: item for item in legacy_profiles}
-    profiles = tuple(replace(profile, label=descriptions.get(profile.slot, {}).get("label") or profile.label,
-                             power_pct=descriptions.get(profile.slot, {}).get("power_pct", profile.power_pct)) for profile in example.profiles)
-    if descriptions and (len(descriptions) != 5 or set(descriptions) != set(range(1, 6))):
-        raise ValueError("Invalid legacy profile slots")
-    def rules(name):
-        result = []
-        for item in automation.get(name, ()):
-            rule = AutomationRule(**item)
-            rule.validate()
-            values = asdict(rule)
-            values.pop("slot")
-            result.append(IntegrationRule(profile_id=f"profile_{rule.slot}", **values))
-        return tuple(result)
-    return replace(example, enabled=msi.get("enabled", False), auto_enabled=msi.get("auto", False),
-                   executable=msi.get("executable", ""), gpu_id=msi.get("gpu_id", ""), profiles=profiles,
-                   application_rules=rules("applications"), system_rules=rules("system"))
 
 
 def hotkey_actions(modules: tuple[IntegrationDefinition, ...]) -> tuple[str, ...]:

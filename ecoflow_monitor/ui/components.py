@@ -401,6 +401,7 @@ class StatusBadge(QToolButton):
         self.outlined = False
         self.compact = False
         self.indicator_only = False
+        self.center_content = False
         self.source = ""
         self.source_detail = ""
         self.setObjectName("status_badge")
@@ -477,15 +478,31 @@ class StatusBadge(QToolButton):
         painter.setPen(QColor(status_color(self.controller)))
         painter.setFont(self.font())
         side, padding, gap = self._mark_geometry()
-        left = (self.width() - side) / 2 if self.indicator_only else padding
+        text = ""
+        text_width = 0
+        if not self.indicator_only:
+            text_width = max(1, self.width() - padding * 2 - side - gap)
+            text = self.fontMetrics().elidedText(self.display_text(), Qt.TextElideMode.ElideRight, text_width)
+            if self.center_content:
+                text_width = min(text_width, self.fontMetrics().horizontalAdvance(text))
+        if self.indicator_only:
+            left = (self.width() - side) / 2
+        elif self.center_content:
+            group_width = side + gap + text_width
+            left = max(padding, (self.width() - group_width) // 2)
+        else:
+            left = padding
         mark = QRectF(left, max(0, (self.height() - side) / 2), side, side)
         paint_status_mark(painter, mark, self.motion, self.outlined)
         if self.indicator_only:
             return
-        rect = self.rect().adjusted(padding + side + gap, 0, -padding, 0)
-        text = self.fontMetrics().elidedText(self.display_text(), Qt.TextElideMode.ElideRight, max(1, rect.width()))
+        if self.center_content:
+            rect = QRectF(left + side + gap, 0, text_width, self.height())
+        else:
+            rect = self.rect().adjusted(padding + side + gap, 0, -padding, 0)
         if self.outlined:
-            draw_outlined(painter, text, self.font(), rect, QColor(status_color(self.controller)), False)
+            draw_outlined(painter, text, self.font(), rect, QColor(status_color(self.controller)), False,
+                          center=self.center_content)
         else:
             painter.drawText(rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
 

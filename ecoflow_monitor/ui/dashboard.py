@@ -1,11 +1,12 @@
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QScrollArea, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QScrollArea, QToolButton, QVBoxLayout, QWidget
 
 from ecoflow_monitor.ui.common import ScreenTracker, clamp_window, effective_scale, scaled_font
 from ecoflow_monitor.ui.components import Navigation, StatusBadge, TitleBar
 from ecoflow_monitor.ui.dashboard_summary import DashboardSummary
 from ecoflow_monitor.ui.monitoring import MonitoringPage
+from ecoflow_monitor.ui.polling import telemetry_source_text
 from ecoflow_monitor.ui.reference_style import icon_path
 from ecoflow_monitor.ui.resize import WindowResize
 from ecoflow_monitor.ui.scrollbar import install_scrollbars
@@ -28,7 +29,7 @@ class Dashboard(SettingsWindow):
         self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowTitle(t("app_title"))
-        self.monitoring = MonitoringPage(controller, open_mini, self)
+        self.monitoring = MonitoringPage(controller, open_mini, self, show_status=False)
         self.monitoring.notifications.navigate_requested.connect(self.navigate_notification)
         scroll = QScrollArea(self)
         scroll.setWidgetResizable(True)
@@ -64,8 +65,11 @@ class Dashboard(SettingsWindow):
         self.summary.hide()
         self._summary_wrapped = False
         self.titlebar.layout().setStretchFactor(self.brand, 0)
-        self.titlebar.layout().insertWidget(2, self.summary)
+        self.connection_status = StatusBadge(controller, self.titlebar, retry_credentials=True)
+        self.connection_status.center_content = True
+        self.titlebar.layout().insertWidget(2, self.connection_status, 0, Qt.AlignmentFlag.AlignVCenter)
         self.titlebar.layout().insertStretch(3, 1)
+        self.titlebar.layout().insertWidget(4, self.summary)
         body = QHBoxLayout()
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
@@ -82,8 +86,6 @@ class Dashboard(SettingsWindow):
         self.device_label.setTextFormat(Qt.TextFormat.PlainText)
         self.device_label.setObjectName("secondary")
         sidebar.addWidget(self.device_label)
-        self.sidebar_status = StatusBadge(controller, self.sidebar, retry_credentials=True)
-        sidebar.addWidget(self.sidebar_status)
         body.addWidget(self.sidebar)
         self.page_container = QWidget(self.shell)
         pages = QVBoxLayout(self.page_container)
@@ -106,7 +108,6 @@ class Dashboard(SettingsWindow):
         self._last_language = controller.settings.language
         controller.changed.connect(self.refresh)
         self.monitor_readings = self.monitoring.readings
-        self.connection_status = self.monitoring.status
         self.apply_appearance()
         x, y, width, height = controller.settings.dashboard_geometry
         self.resize(width, height)
@@ -229,8 +230,6 @@ class Dashboard(SettingsWindow):
             return
         self.monitoring.refresh()
         self.device_label.setText(self.controller.device_name)
-        if hasattr(self, "sidebar_status"):
-            self.sidebar_status.refresh()
         if self._last_language != self.controller.settings.language:
             self._last_language = self.controller.settings.language
             self._translations.refresh()
@@ -242,32 +241,50 @@ class Dashboard(SettingsWindow):
         self.error_label.setVisible(self.tabs.currentIndex() != 0 and bool(self.error_label.text()))
 
     def _refresh_summary(self):
-        if self.tabs.currentIndex() <= 0:
-            self.summary.hide()
+        if not hasattr(self, "summary"):
             return
         settings = self.controller.ui_settings
-        self.summary.refresh(self._scale, settings.dashboard_summary_order, settings.dashboard_opacity == 0)
+        self.connection_status.outlined = settings.dashboard_opacity == 0
+        source = self.controller.telemetry_source
+        self.connection_status.source = telemetry_source_text(source, compact=True)
+        self.connection_status.source_detail = telemetry_source_text(source)
+        self.connection_status.refresh()
+        self.connection_status.ensurePolished()
+        if self.tabs.currentIndex() <= 0:
+            self.summary.hide()
+        else:
+            self.summary.refresh(self._scale, settings.dashboard_summary_order, settings.dashboard_opacity == 0)
         self._layout_summary()
 
     def _layout_summary(self):
-        if self.tabs.currentIndex() <= 0 or not self.summary.order:
-            return
         row = self.titlebar.layout()
         margins = row.contentsMargins()
         shell = self.shell.layout()
         shell_margins = shell.contentsMargins()
-        controls = [self.brand, self.close_button]
+        controls = [self.brand, self.connection_status, self.close_button]
         if not self.navigation_button.isHidden():
             controls.append(self.navigation_button)
         row_width = self.width() - shell_margins.left() - shell_margins.right() - margins.left() - margins.right()
-        inline_width = row_width - row.spacing() * len(controls)
-        inline_width -= sum(row.itemAt(row.indexOf(control)).sizeHint().width() for control in controls)
-        reading_width = self.summary.reading_width()
-        status = self.summary.status
-        wrapped = reading_width + status.minimumSizeHint().width() > inline_width
-        self.summary.row.setContentsMargins(margins.left() if wrapped else 0, 0, margins.right() if wrapped else 0, 0)
-        available = row_width if wrapped else inline_width
-        self.summary.set_status_compact(reading_width + status.full_size_hint().width() > available)
+        control_width = sum(
+            control.sizeHint().width() for control in controls if control is not self.connection_status
+        )
+        available = row_width - control_width - row.spacing() * max(0, len(controls) - 1)
+        status = self.connection_status
+        full_width = status.full_size_hint().width()
+        compact_width = status.minimumSizeHint().width()
+        reading_width = self.summary.width()
+        has_readings = self.tabs.currentIndex() > 0 and bool(self.summary.order)
+        if has_readings and full_width + reading_width + row.spacing() <= available:
+            compact = False
+            wrapped = False
+        elif has_readings and compact_width + reading_width + row.spacing() <= available:
+            compact = True
+            wrapped = False
+        else:
+            compact = full_width > available
+            wrapped = has_readings
+        status.set_indicator_only(compact)
+        status.setFixedWidth(status.sizeHint().width())
         if wrapped != self._summary_wrapped:
             self._summary_wrapped = wrapped
             if wrapped:
@@ -275,8 +292,8 @@ class Dashboard(SettingsWindow):
                 shell.insertWidget(1, self.summary, 0, Qt.AlignmentFlag.AlignLeft)
             else:
                 shell.removeWidget(self.summary)
-                row.insertWidget(2, self.summary)
-        self.summary.show()
+                row.insertWidget(row.indexOf(self.close_button), self.summary)
+        self.summary.setVisible(self.tabs.currentIndex() > 0)
 
     def refresh_monitoring(self):
         self.refresh()
@@ -324,7 +341,7 @@ class Dashboard(SettingsWindow):
     def hideEvent(self, event):
         super().hideEvent(event)
         self.monitoring.close_integration_history()
-        self.monitoring.msi_section.set_expanded(False)
+        self.monitoring.integration_section.set_expanded(False)
         self.visibility_changed.emit(False)
 
     def keyPressEvent(self, event):
@@ -349,14 +366,10 @@ class Dashboard(SettingsWindow):
         self.error_label.clear()
         self._draft_changed()
 
-    def closeEvent(self, event):
-        self.device_profiles.cancel_station_setup()
-        if self._quitting:
-            event.accept()
-            return
+    def confirm_close(self) -> bool:
         self._draft_changed()
         if self._dirty:
-            prompt = QMessageBox(self)
+            prompt = QMessageBox(QApplication.activeModalWidget() or self)
             prompt.setWindowTitle(t("unsaved_title"))
             prompt.setText(t("unsaved_message"))
             save = prompt.addButton(t("save"), QMessageBox.ButtonRole.AcceptRole)
@@ -369,12 +382,18 @@ class Dashboard(SettingsWindow):
             if selected is save:
                 self.save()
                 self._draft_changed()
-                if self._dirty:
-                    event.ignore()
-                    return
-            elif selected is not discard:
-                event.ignore()
-                return
+                return not self._dirty
+            return selected is discard
+        return True
+
+    def closeEvent(self, event):
+        self.device_profiles.cancel_station_setup()
+        if self._quitting:
+            event.accept()
+            return
+        if not self.confirm_close():
+            event.ignore()
+            return
         self.preview_changed.emit(None)
         self.load_draft()
         self._close_credentials()

@@ -3,14 +3,19 @@ import json
 from pathlib import Path
 import uuid
 
+from PySide6.QtCore import QUrl
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QFileDialog, QHBoxLayout, QLabel, QLineEdit, QVBoxLayout
 
 from ecoflow_monitor.adapters.executables import local_executable
-from ecoflow_monitor.integrations import IntegrationDefinition, afterburner_example
+from ecoflow_monitor.integrations import IntegrationDefinition
 from ecoflow_monitor.i18n import t
 from ecoflow_monitor.ui.common import action, hint
-from ecoflow_monitor.ui.components import ActionLayout, DesignDialog, FormLayout
+from ecoflow_monitor.ui.components import ActionLayout, DesignDialog, FormLayout, LinkButton
 from ecoflow_monitor.ui.dialogs import confirm
+
+
+INTEGRATION_TEMPLATE_URL = "https://github.com/get-it-simple/EcoFlow-Monitor/blob/HEAD/examples/integration.template.json"
 
 
 class IntegrationCreationDialog(DesignDialog):
@@ -21,7 +26,7 @@ class IntegrationCreationDialog(DesignDialog):
         self.resize(760, 520)
         self.modules = modules
         self.module = None
-        self.template = IntegrationDefinition(uuid.uuid4().hex, "")
+        self.template = IntegrationDefinition(uuid.uuid4().hex, "", conditions=())
         layout = QVBoxLayout(self)
         layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(24)
@@ -36,7 +41,9 @@ class IntegrationCreationDialog(DesignDialog):
         layout.addLayout(form)
         options = ActionLayout()
         options.addWidget(action(t("integration_import"), self.import_module))
-        options.addWidget(action(t("integration_use_example"), self.use_example))
+        template_link = LinkButton(t("integration_template_link"))
+        template_link.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(INTEGRATION_TEMPLATE_URL)))
+        options.addWidget(template_link)
         options.addStretch()
         layout.addLayout(options)
         layout.addWidget(hint(t("integration_creation_hint")))
@@ -103,11 +110,6 @@ class IntegrationCreationDialog(DesignDialog):
                 self.fill(module)
         except (OSError, ValueError, TypeError, KeyError, AttributeError):
             self.error.setText(t("invalid_integration"))
-
-    def use_example(self):
-        if (self.label.text().strip() or self.path.text()) and not confirm(self, t("replace_integration_draft"), "integration_use_example"):
-            return
-        self.fill(afterburner_example())
 
     def save(self):
         try:

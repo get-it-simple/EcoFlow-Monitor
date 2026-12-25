@@ -2,6 +2,11 @@ from PySide6.QtCore import QCoreApplication, QEvent, QEventLoop, QTimer
 from shiboken6 import isValid
 
 
+class NoCredentials:
+    def read(self, reference):
+        raise AssertionError("UI tests must not access credentials")
+
+
 def flush_deletions(qapp):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
     qapp.processEvents()

@@ -1,15 +1,17 @@
 from dataclasses import replace
 import json
+from pathlib import Path
 
 import pytest
 
-from ecoflow_monitor.integrations import IntegrationRule
-from ecoflow_monitor.settings import AppSettings, SettingsError, SettingsStore
+from ecoflow_monitor.integrations import IntegrationDefinition, IntegrationRule
+from ecoflow_monitor.settings import AppSettings, HotkeyBinding, SettingsError, SettingsStore
+from integration_fixtures import demo_integration
 
 
 def test_settings_roundtrip_preserves_order_and_does_not_contain_credentials(tmp_path):
     store = SettingsStore(tmp_path / "settings.json")
-    settings = replace(AppSettings(), language="uk", integrations=(replace(AppSettings().integrations[0], enabled=True, system_rules=(IntegrationRule("b", "profile_5", max_soc=20), IntegrationRule("a", "profile_2", min_soc=20))),), mini_metrics=("output_power", "battery_level"))
+    settings = replace(AppSettings(), language="uk", integrations=(replace(demo_integration(), enabled=True, system_rules=(IntegrationRule("b", "profile_5", max_soc=20), IntegrationRule("a", "profile_2", min_soc=20))),), mini_metrics=("output_power", "battery_level"))
     store.save(settings)
     assert store.load() == settings
     payload = json.loads(store.path.read_text(encoding="utf-8"))
@@ -76,7 +78,7 @@ def test_invalid_file_is_preserved_until_explicit_save_with_backup(tmp_path):
     assert store.path.read_bytes() == b"broken original"
     store.save(AppSettings(), explicit=True)
     assert store.path.with_suffix(".json.bak").read_bytes() == b"broken original"
-    assert store.load().integrations[0].enabled is False
+    assert store.load().integrations == ()
 
 
 def test_failed_atomic_publish_preserves_previous_file(tmp_path, monkeypatch):
@@ -96,6 +98,67 @@ def test_version_zero_migrates_without_erasing_values():
     settings = AppSettings.from_dict({"language": "uk", "ui_scale": 1.5})
     assert settings.language == "uk" and settings.scale == 1.5
     assert settings.to_dict()["version"] == 4
+
+
+@pytest.mark.parametrize("version", [0, 1])
+def test_legacy_settings_drop_provider_data_and_keep_application_hotkeys(version):
+    settings = AppSettings.from_dict({
+        "version": version,
+        "afterburner": {"profiles": "obsolete data"},
+        "automation": ["obsolete data"],
+        "hotkeys": [
+            {"action": "toggle_auto", "combo": "Ctrl+Alt+A", "enabled": True},
+            {"action": "profile_1", "combo": "Ctrl+Alt+1", "enabled": True},
+            {"action": "toggle_monitor", "combo": "Ctrl+Alt+M", "enabled": True},
+        ],
+    })
+    assert settings.integrations == ()
+    assert settings.hotkeys[0] == HotkeyBinding("toggle_monitor", "Ctrl+Alt+M", True)
+    assert [binding.action for binding in settings.hotkeys] == ["toggle_monitor", "open_dashboard", "recover_widgets"]
+
+
+@pytest.mark.parametrize("version", [2, 3, 4])
+def test_settings_remove_only_obsolete_driver_and_its_hotkeys_on_save(tmp_path, version):
+    store = SettingsStore(tmp_path / "settings.json")
+    cli_module = replace(demo_integration(), id="retired-custom", label="MSI Afterburner")
+    cli_hotkeys = [
+        {"action": "auto:retired-custom", "combo": "Ctrl+Alt+B", "enabled": True},
+        {"action": "profile:retired-custom:profile_1", "combo": "Ctrl+Alt+2", "enabled": True},
+    ]
+    original = AppSettings().to_dict()
+    original["version"] = version
+    original["integrations"] = [
+        {"driver": "afterburner", "id": "retired", "profiles": "obsolete data"},
+        cli_module.to_dict(),
+    ]
+    default_bindings = original["hotkeys"].copy()
+    original["hotkeys"] += cli_hotkeys + [
+        {"action": "auto:retired", "combo": "Ctrl+Alt+A", "enabled": True},
+        {"action": "profile:retired:profile_1", "combo": "Ctrl+Alt+1", "enabled": True},
+    ]
+    serialized = json.dumps(original)
+    store.path.write_text(serialized, encoding="utf-8")
+
+    loaded = store.load()
+    assert store.path.read_text(encoding="utf-8") == serialized
+    assert loaded.integrations == (cli_module,)
+    assert loaded.hotkeys == tuple(HotkeyBinding(**binding) for binding in [*default_bindings, *cli_hotkeys])
+
+    store.save(loaded)
+    saved = json.loads(store.path.read_text(encoding="utf-8"))
+    assert saved["version"] == 4
+    assert saved["integrations"] == [cli_module.to_dict()]
+    assert saved["hotkeys"] == default_bindings + cli_hotkeys
+    assert store.load() == loaded
+
+
+def test_repository_integration_template_imports_after_filling_name_and_path():
+    path = Path(__file__).resolve().parents[1] / "examples/integration.template.json"
+    template = json.loads(path.read_text(encoding="utf-8"))
+    assert template["label"] == template["executable"] == ""
+    module = IntegrationDefinition.from_dict(dict(template, label="Demo CLI", executable="demo.exe"))
+    assert not module.enabled and not module.auto_enabled and not module.allow_launch
+    assert not any((module.conditions, module.mapping, module.profiles, module.application_rules, module.system_rules))
 
 
 def test_background_opacity_defaults_for_existing_settings():
@@ -134,10 +197,10 @@ def test_future_schema_is_not_silently_overwritten(tmp_path):
     assert store.path.read_text(encoding="utf-8") == '{"version": 999}'
 
 
-def test_reordered_json_profiles_keep_their_slot_identity():
-    payload = AppSettings().to_dict()
-    for profile in payload["integrations"][0]["profiles"]:
-        profile["power_pct"] = {1: 100, 2: 95, 3: 90, 4: 85, 5: 51}[profile["slot"]]
+def test_reordered_cli_profiles_keep_their_legacy_metadata():
+    payload = replace(AppSettings(), integrations=(demo_integration(),)).to_dict()
+    for slot, (profile, power) in enumerate(zip(payload["integrations"][0]["profiles"], (100, 95, 90, 85, 51)), start=1):
+        profile.update(slot=slot, power_pct=power)
     payload["integrations"][0]["profiles"].reverse()
     settings = AppSettings.from_dict(payload)
     assert [(profile.slot, profile.power_pct) for profile in sorted(settings.integrations[0].profiles, key=lambda item: item.slot)] == [(1, 100), (2, 95), (3, 90), (4, 85), (5, 51)]

@@ -21,7 +21,6 @@ from ecoflow_monitor.domain import ConnectionState
 from ecoflow_monitor.polling import PollingPreferences, PollingState
 from ecoflow_monitor.settings import AppSettings, SettingsStore
 from ecoflow_monitor.station_setup import MAX_PREVIEW_BYTES
-from ecoflow_monitor.ui.monitoring import MonitoringPage
 from ecoflow_monitor.ui.settings_window import SettingsWindow
 from ecoflow_monitor.ui.dashboard import Dashboard
 
@@ -557,17 +556,18 @@ def test_failed_startup_key_request_can_be_retried_from_main_status(controller, 
     controller.tick()
     qapp.processEvents()
     assert len(attempts) == 1
-    page = MonitoringPage(controller, lambda: None)
-    page.show()
-    page.status.refresh()
+    window = Dashboard(controller, lambda: None)
+    window.show()
+    status = window.connection_status
     try:
-        assert page.status.focusPolicy() == Qt.FocusPolicy.StrongFocus
+        assert status.isVisible() and status.parentWidget() is window.titlebar
+        assert status.focusPolicy() == Qt.FocusPolicy.StrongFocus
         if activation == "click":
-            page.status.click()
+            status.click()
         else:
-            QTest.keyClick(page.status, Qt.Key.Key_Return if activation == "enter" else Qt.Key.Key_Space)
+            QTest.keyClick(status, Qt.Key.Key_Return if activation == "enter" else Qt.Key.Key_Space)
         wait_until(qapp, lambda: len(attempts) == 2)
-        page.status.click()
+        status.click()
         assert len(attempts) == 2
         release.set()
         wait_until(qapp, lambda: "api" not in controller._active)
@@ -575,7 +575,7 @@ def test_failed_startup_key_request_can_be_retried_from_main_status(controller, 
         assert not controller.can_retry_credentials
     finally:
         release.set()
-        page.close()
+        window.reject()
 
 
 @pytest.mark.design
@@ -618,7 +618,7 @@ def test_connection_sections_remain_readable_at_localized_scales(controller, qap
         controller.notice = "onepassword_access_error"
         controller.changed.emit()
         qapp.processEvents()
-        status = window.monitoring.status
+        status = window.connection_status
         assert status.width() >= status.sizeHint().width()
         assert status.focusPolicy() == Qt.FocusPolicy.StrongFocus
         assert window.grab().save(str(folder / "monitoring-retry.png"))

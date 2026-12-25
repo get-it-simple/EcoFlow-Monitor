@@ -145,7 +145,10 @@ Choose the application's local `.exe` or Windows shortcut, configure its CLI
 commands and profiles, then enable the integration and save. Modules can be
 edited, exported, or removed without rebuilding the application.
 
-MSI Afterburner is included only as a removable example, disabled by default.
+To start from the [CLI integration template](examples/integration.template.json),
+download it, fill in `label` and `executable`, and use **Import JSON**. Give
+each integration a distinct `id`. The template starts disabled. Configure the
+commands, profiles, and automation conditions you need before enabling it.
 
 Each integration has independent Auto settings and ordered rules. Application
 rules take priority over system rules; the first matching rule wins. Auto waits
@@ -163,9 +166,9 @@ Successful command dispatch does not confirm that an application applied a profi
 The last successful profile is saved locally for each integration. Auto avoids
 resending it after sleep or restarting EcoFlow Monitor while the same target
 process is still running. Restarting the target application requires a new
-application of the matching profile. Manual MSI **Apply profile** can resend it.
-After a failure, Auto makes one new attempt when the matching profile changes,
-the target becomes available again, or Windows resumes with fresh readings.
+application of the matching profile. Auto can recover from a permission failure
+once an approved helper connects. A command that may already have run requires
+an explicit retry of that profile.
 
 Integration rules use Windows process events when available. A shared check
 every two seconds covers process discovery if the event subscription is unavailable.
@@ -309,6 +312,6 @@ change is needed. Submit the JSON file to this project on GitHub.
 | pytest-xdist | Parallel tests only |
 
 Credentials and global hotkeys use Windows APIs. This independent project is not
-affiliated with EcoFlow or MSI.
+affiliated with EcoFlow.
 
 </details>

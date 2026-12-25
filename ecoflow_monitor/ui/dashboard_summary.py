@@ -1,9 +1,6 @@
-from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QHBoxLayout, QLayout, QSizePolicy, QWidget
 
 from ecoflow_monitor.settings import DASHBOARD_SUMMARY_METRICS
-from ecoflow_monitor.ui.components import StatusBadge
-from ecoflow_monitor.ui.polling import telemetry_source_text
 from ecoflow_monitor.ui.readings import MetricReading
 from ecoflow_monitor.ui.tokens import SPACE, TOKENS
 
@@ -19,8 +16,6 @@ class DashboardSummary(QWidget):
         for reading in self.readings.values():
             reading.setProperty("focus_target", True)
             reading.box.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
-        self.status = StatusBadge(controller, self, retry_credentials=True)
-        self.status.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.order = ()
         self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Preferred)
 
@@ -31,29 +26,17 @@ class DashboardSummary(QWidget):
                 self.row.takeAt(0)
             for key in order:
                 self.row.addWidget(self.readings[key])
-            self.row.addWidget(self.status, 0, Qt.AlignmentFlag.AlignVCenter)
-            items = [*(self.readings[key] for key in order), self.status]
+            items = [self.readings[key] for key in order]
             for first, second in zip(items, items[1:]):
                 self.setTabOrder(first, second)
         self.row.setSpacing(round(SPACE[1] * scale))
         for reading in self.readings.values():
             reading.material = "Clear" if clear else "Panel"
             reading.configure(scale, TOKENS["widget"]["minimalValueSize"], clear, labels=False,
-                              padding=TOKENS["widget"]["minimalPadding"], fixed_slot=True)
+                              padding=TOKENS["widget"]["minimalPadding"], fixed_slot=True, center_value=True)
             reading.setFixedWidth(reading.baseline_size().width())
-        source = self.controller.telemetry_source
-        self.status.outlined = clear
-        self.status.source = telemetry_source_text(source, compact=True)
-        self.status.source_detail = telemetry_source_text(source)
-        self.status.refresh()
-        self.status.ensurePolished()
-
-    def set_status_compact(self, compact):
-        self.status.set_indicator_only(compact)
-        width = self.status.sizeHint().width()
-        self.status.setFixedWidth(width)
-        margins = self.row.contentsMargins()
-        self.setFixedWidth(self.reading_width() + width + margins.left() + margins.right())
+        self.setFixedWidth(self.reading_width())
 
     def reading_width(self):
-        return sum(reading.minimumWidth() for reading in self.readings.values()) + self.row.spacing() * len(self.readings)
+        minimums = sum(reading.minimumWidth() for reading in self.readings.values())
+        return minimums + self.row.spacing() * max(0, len(self.order) - 1)

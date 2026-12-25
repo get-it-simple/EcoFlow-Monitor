@@ -117,13 +117,15 @@ class SettingsWindow(QDialog):
         self._refresh_log_status()
         install_scrollbars(self)
 
-    def _tab(self, title: str, show_title=True):
+    def _tab(self, title: str, show_title=True, *, reserve_vertical_scrollbar=False):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        if reserve_vertical_scrollbar:
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         scroll.setWidget(body)
         layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(24)
@@ -644,7 +646,7 @@ class SettingsWindow(QDialog):
         self.metrics.move_selected(direction)
 
     def _build_hotkeys(self):
-        layout = self._tab(t("hotkeys_settings"))
+        layout = self._tab(t("hotkeys_settings"), reserve_vertical_scrollbar=True)
         layout.addWidget(hint(t("hotkey_hint")))
         layout.setSpacing(32)
         self.hotkey_body = QWidget()
@@ -941,26 +943,15 @@ class SettingsWindow(QDialog):
     def gather(self, validate_paths=True):
         current = self.controller.settings
         serial = self._selected_serial()
-        hotkeys = tuple(HotkeyBinding(action_name, editor.combo(), enabled.isChecked()) for action_name, (field, editor, enabled) in self.hotkey_rows.items())
-        previous_actions = {binding.action for binding in self._baseline.hotkeys}
-        hotkeys = tuple(binding for binding in hotkeys if binding.action in previous_actions or binding.combo or binding.enabled)
-        modules = self.integrations_editor.modules(validate_paths)
-        baseline = {module.id: module for module in self._baseline.integrations}
-        latest = {module.id: module for module in current.integrations}
-        merged = []
-        for module in modules:
-            if module.id in baseline and module.id in latest:
-                edits = {name: getattr(module, name) for name in module.__dataclass_fields__ if getattr(module, name) != getattr(baseline[module.id], name)}
-                module = replace(latest[module.id], **edits)
-            merged.append(module)
-        merged.extend(module for module in current.integrations if module.id not in baseline and module.id not in {item.id for item in modules})
+        modules = self._integration_draft(current, validate_paths)
+        hotkeys = self._hotkey_draft(current, modules)
         draft = replace(
             self._baseline, serial=serial or "", capacity_wh=self.capacity.value(),
             **self.onepassword.settings_fields(),
             **self.device_profiles.settings_fields(),
             manual_min=self.minimum.value() if self.minimum.value() >= 0 else None,
             manual_max=self.maximum.value() if self.maximum.value() >= 0 else None,
-            integrations=tuple(merged),
+            integrations=modules,
             hotkeys=hotkeys, language=self.language.currentData(), scale=self.scale.value() / 100,
             logging_mode=self.logging_mode.currentData(),
             telemetry_export=self._export_preferences(),
@@ -978,6 +969,54 @@ class SettingsWindow(QDialog):
         )
         changes = {name: getattr(draft, name) for name in draft.__dataclass_fields__ if getattr(draft, name) != getattr(self._baseline, name)}
         return replace(current, **changes)
+
+    def _integration_draft(self, current, validate_paths):
+        baseline = {module.id: module for module in self._baseline.integrations}
+        latest = {module.id: module for module in current.integrations}
+        merged = []
+        for module in self.integrations_editor.modules():
+            previous = baseline.get(module.id)
+            if previous is not None and module.id not in latest:
+                continue
+            if validate_paths:
+                module = self.integrations_editor.normalize_executables(module, previous)
+            if previous is not None:
+                live = latest[module.id]
+                edits = {name: getattr(module, name) for name in module.__dataclass_fields__ if getattr(module, name) != getattr(previous, name)}
+                for field in ("application_rules", "system_rules"):
+                    if field in edits:
+                        edits[field] = self._merge_rules(edits[field], getattr(previous, field), getattr(live, field))
+                module = replace(live, **edits)
+            merged.append(module)
+        draft_ids = {module.id for module in merged}
+        merged.extend(module for identity, module in latest.items() if identity not in baseline and identity not in draft_ids)
+        return tuple(merged)
+
+    @staticmethod
+    def _merge_rules(draft, baseline, current):
+        previous = {rule.id: rule for rule in baseline}
+        latest = {rule.id: rule for rule in current}
+        merged = []
+        for rule in draft:
+            old = previous.get(rule.id)
+            if old is None:
+                merged.append(rule)
+            elif rule.id in latest:
+                edits = {name: getattr(rule, name) for name in rule.__dataclass_fields__ if getattr(rule, name) != getattr(old, name)}
+                merged.append(replace(latest[rule.id], **edits))
+        draft_ids = {rule.id for rule in merged}
+        merged.extend(rule for identity, rule in latest.items() if identity not in previous and identity not in draft_ids)
+        return tuple(merged)
+
+    def _hotkey_draft(self, current, modules):
+        baseline = {binding.action: binding for binding in self._baseline.hotkeys}
+        merged = {binding.action: binding for binding in current.hotkeys}
+        for name, (_, editor, enabled) in self.hotkey_rows.items():
+            binding = HotkeyBinding(name, editor.combo(), enabled.isChecked())
+            if binding != baseline.get(name, HotkeyBinding(name)):
+                merged[name] = binding
+        actions = set(hotkey_actions(modules))
+        return tuple(binding for name, binding in merged.items() if name in actions)
 
     def _overlay_draft(self, kind):
         baseline = self._baseline.widget.overlay
@@ -1053,9 +1092,10 @@ class SettingsWindow(QDialog):
         try:
             draft = self.gather()
             validate_bindings(draft.hotkeys)
+            credentials = self._entered_credentials()
             if self.preflight is not None:
                 rollback = self.preflight(draft)
-            self.controller.apply_settings(draft, self._entered_credentials(), profile_catalog=self.device_profiles.catalog)
+            self.controller.apply_settings(draft, credentials, profile_catalog=self.device_profiles.catalog)
             name = self._loaded_device_names.get(draft.serial)
             if name:
                 self.controller.metadata.remember_name(draft.serial, name)

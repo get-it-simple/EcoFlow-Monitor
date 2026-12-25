@@ -54,6 +54,88 @@ def test_settings_rows_fit_without_stretching_and_hotkeys_align(runtime, qapp, l
 
 @pytest.mark.design
 @pytest.mark.parametrize("language", ["en", "uk"])
+@pytest.mark.parametrize("scale", [1, 2])
+@pytest.mark.parametrize("window_kind", ["dashboard", "settings"])
+def test_hotkey_integration_expansion_keeps_reserved_scrollbar_gutter(runtime, qapp, language, scale, window_kind):
+    from PySide6.QtCore import QPoint
+    from ecoflow_monitor.integrations import IntegrationDefinition, IntegrationProfile
+    from ecoflow_monitor.settings import HotkeyBinding
+    from ecoflow_monitor.ui.settings_window import SettingsWindow
+
+    module = IntegrationDefinition(
+        "synthetic_hotkeys", "Synthetic hotkeys", enabled=True,
+        profiles=tuple(
+            IntegrationProfile(f"profile_{index:02d}", f"Synthetic profile {index + 1}")
+            for index in range(16)
+        ),
+    )
+    controller = runtime.controller
+    controller.apply_settings(replace(
+        controller.settings,
+        language=language,
+        scale=scale,
+        integrations=(module,),
+        hotkeys=(HotkeyBinding("toggle_monitor"),),
+    ))
+
+    window = runtime.dashboard if window_kind == "dashboard" else SettingsWindow(controller)
+    window.load_draft()
+    if window_kind == "dashboard":
+        window.navigation.setCurrentRow(window.page_keys.index("hotkeys_settings"))
+    else:
+        index = next(index for index in range(window.tabs.count())
+                     if window.tabs.tabText(index) == i18n.t("hotkeys_settings"))
+        window.tabs.setCurrentIndex(index)
+    scroll = window.tabs.currentWidget()
+    window.resize(round(1184 * scale), round(900 * scale))
+    window.show()
+    qapp.processEvents()
+
+    scrollbar = scroll.verticalScrollBar()
+    assert scrollbar.maximum() == scrollbar.minimum()
+    assert scroll.horizontalScrollBar().maximum() == 0
+    viewport_width = scroll.viewport().width()
+
+    def geometry_in_viewport(widget):
+        return widget.mapTo(scroll.viewport(), QPoint(0, 0)).x(), widget.width()
+
+    global_editor = window.hotkey_rows["toggle_monitor"][1]
+    global_geometry = geometry_in_viewport(global_editor)
+    section = window.hotkey_sections[module.id]
+    section.set_expanded(True)
+    qapp.processEvents()
+    assert scrollbar.maximum() > scrollbar.minimum()
+    assert scroll.horizontalScrollBar().maximum() == 0
+    assert scroll.viewport().width() == viewport_width
+    assert geometry_in_viewport(global_editor) == global_geometry
+
+    profile_editor = window.hotkey_rows[f"profile:{module.id}:profile_00"][1]
+    profile_geometry = geometry_in_viewport(profile_editor)
+    profile_editor.set_combo("ctrl+alt+f9")
+    scrollbar.setValue(scrollbar.maximum())
+    qapp.processEvents()
+    assert scrollbar.value() == scrollbar.maximum()
+    section.set_expanded(False)
+    qapp.processEvents()
+    assert scrollbar.maximum() == scrollbar.minimum()
+    assert scroll.viewport().width() == viewport_width
+    assert geometry_in_viewport(global_editor) == global_geometry
+
+    section.set_expanded(True)
+    qapp.processEvents()
+    assert scrollbar.maximum() > scrollbar.minimum()
+    assert profile_editor.combo() == "ctrl+alt+f9"
+    assert scroll.viewport().width() == viewport_width
+    assert geometry_in_viewport(global_editor) == global_geometry
+    assert geometry_in_viewport(profile_editor) == profile_geometry
+
+    if window_kind == "settings":
+        window.close()
+        window.deleteLater()
+
+
+@pytest.mark.design
+@pytest.mark.parametrize("language", ["en", "uk"])
 @pytest.mark.parametrize("scale", [1, 1.25, 1.5, 2])
 def test_monitoring_cards_have_padding_and_output_groups_reflow(runtime, qapp, language, scale):
     controller = runtime.controller

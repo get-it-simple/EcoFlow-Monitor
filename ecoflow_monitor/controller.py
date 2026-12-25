@@ -76,6 +76,8 @@ class IntegrationState:
     busy: bool = False
     dispatch_revision: int = 0
     gate: AutomationGate[str] = field(default_factory=AutomationGate)
+    elevation_retry_profile: str | None = None
+    automatic_replay_blocked: set[str] = field(default_factory=set)
     next_scan: float = 0
     auto_reason: str = "automation_paused"
 
@@ -267,6 +269,7 @@ class Controller(QObject):
             self._resume_scans = {module.id for module in self.settings.integrations if module.enabled}
             for state in self.integration_states.values():
                 state.gate.suspend()
+                state.elevation_retry_profile = None
                 state.auto_reason = "automation_paused"
         self.system_activity_changed.emit(activity)
         self._activity_timer.start(0)
@@ -1242,7 +1245,7 @@ class Controller(QObject):
         event("settings_saved")
         if not profile_changed and credentials is None and replace(previous, logging_mode=settings.logging_mode,
                 polling=settings.polling, telemetry_export=settings.telemetry_export,
-                pause_on_display_off=settings.pause_on_display_off) == settings:
+                pause_on_display_off=settings.pause_on_display_off, start_with_windows=settings.start_with_windows) == settings:
             if previous.telemetry_export != settings.telemetry_export:
                 self._configure_export()
             self._update_demand()
@@ -1390,12 +1393,13 @@ class Controller(QObject):
             return
         state = self.integration_states[integration_id]
         state.gate.reset()
+        state.elevation_retry_profile = None
         self.wake()
         if not state.busy:
             state.result = None
         self.update_preferences(integrations=tuple(replace(item, auto_enabled=enabled) if item.id == integration_id else item for item in self.settings.integrations))
 
-    def request_profile(self, integration_id: str, profile_id: str, automatic: bool = False) -> None:
+    def request_profile(self, integration_id: str, profile_id: str, automatic: bool = False, *, elevation_retry=False) -> None:
         if self._stopped or self.system_activity.paused:
             return
         self.integration_cache.configure(self.settings.integrations)
@@ -1415,10 +1419,11 @@ class Controller(QObject):
                 self._record_integration_history(integration_id, target.label, automatic)
             self.changed.emit()
             return
-        manual_retry = not automatic and module.driver == "afterburner"
-        if state.active_profile == profile_id and not manual_retry and (state.result is None or state.result.success):
+        if automatic and profile_id in state.automatic_replay_blocked:
             return
-        previous_id = state.active_profile or state.transition_from
+        if state.active_profile == profile_id and (state.result is None or state.result.success):
+            return
+        previous_id = state.active_profile or (None if automatic and state.automatic_replay_blocked else state.transition_from)
         previous = next((profile for profile in module.profiles if profile.id == previous_id), None)
         keys = reaction_value_keys(target.activation, *((previous.deactivation,) if previous is not None else ()))
         values = {}
@@ -1440,7 +1445,9 @@ class Controller(QObject):
         state.result = None
         def current():
             return (not self._stopped and not self.system_activity.paused and generation == self._generation
-                    and activity_epoch == self._activity_epoch and self.module(integration_id).enabled)
+                    and activity_epoch == self._activity_epoch and self.module(integration_id).enabled
+                    and (not elevation_retry or self.module(integration_id).auto_enabled and self.access_allowed
+                         and self.fresh_for(self._automation_sensors(module))))
 
         def report(profile, phase, step, result):
             self.telemetry_export.emit("commands", {
@@ -1465,6 +1472,8 @@ class Controller(QObject):
             if revision is None or not current():
                 return profile_id, automatic, TransitionResult(False, error="integration_cancelled")
             options = {"values": values} if values else {}
+            if elevation_retry:
+                options["require_helper"] = True
             if log_commands and isinstance(self.integration_adapter, IntegrationAdapter):
                 options["report"] = report
             outcome = self.integration_adapter.transition(module, previous, target_profile, current, **options)
@@ -1474,6 +1483,10 @@ class Controller(QObject):
         self._submit(kind, operation)
         if task := self._active.get(kind):
             task.integration_state = state
+            task.automatic = automatic
+            task.elevation_retry = elevation_retry
+            if elevation_retry:
+                state.elevation_retry_profile = None
             self._record_integration_history(integration_id, target.label, automatic, task)
         self.changed.emit()
 
@@ -1522,9 +1535,19 @@ class Controller(QObject):
             if state.busy:
                 continue
             rule = module.select(self.telemetry, state.observation.running)
-            profile_id = state.gate.evaluate(rule.profile_id if rule else None, now, state.active_profile)
+            candidate = rule.profile_id if rule else None
+            if candidate in state.automatic_replay_blocked:
+                continue
+            elevation_retry = candidate is not None and candidate == state.elevation_retry_profile
+            if elevation_retry:
+                if not self.integration_adapter.helper_ready(module, state.observation.executable):
+                    continue
+                state.gate.allow_retry(candidate)
+            else:
+                state.elevation_retry_profile = None
+            profile_id = state.gate.evaluate(candidate, now, state.active_profile)
             if profile_id is not None:
-                self.request_profile(module.id, profile_id, automatic=True)
+                self.request_profile(module.id, profile_id, automatic=True, elevation_retry=elevation_retry)
             else:
                 due = state.gate.next_evaluation(state.active_profile)
                 if due > now:
@@ -1797,13 +1820,21 @@ class Controller(QObject):
                     for integration_id, (observation, failure) in outcomes.items():
                         self._finish_scan(integration_id, observation, failure)
             elif kind.startswith("elevate:"):
-                self.notice = "integration_helper_failed" if error else "integration_helper_ready"
+                integration_id = kind.split(":", 1)[1]
+                module = self.module(integration_id)
+                observation = self.integration_states[integration_id].observation
+                ready = (error is None and result is not None and observation.ready
+                         and self.integration_adapter.helper_ready(module, observation.executable))
+                if not interrupted and not isinstance(error, ActivityCancelled):
+                    self.notice = "integration_helper_ready" if ready else "integration_helper_failed"
             elif kind.startswith("elevation_check:"):
-                if result is True and error is None:
-                    self.elevation_needed.emit(kind.split(":", 1)[1])
+                integration_id = kind.split(":", 1)[1]
+                observation = self.integration_states[integration_id].observation
+                if error is None and result and observation.ready and observation.executable == result:
+                    self.elevation_needed.emit(integration_id)
             elif kind.startswith("dispatch:"):
                 self._finish_dispatch(kind, result, error, task)
-            if error is not None and not isinstance(error, (EcoFlowError, CredentialError)):
+            if error is not None and not isinstance(error, (EcoFlowError, CredentialError, ActivityCancelled)):
                 logger.error("Background %s failed (%s)", kind.split(":", 1)[0], type(error).__name__)
             if previous_connection != self.connection:
                 event("connection_changed", state=self.connection.value)
@@ -1842,7 +1873,8 @@ class Controller(QObject):
         if task is not None and getattr(task, "integration_state", state) is not state:
             return
         profile_id, automatic, outcome = result if error is None else (
-            state.requested_profile, True, TransitionResult(False, error="integration_cancelled" if interrupted else "integration_command_failed"))
+            state.requested_profile, getattr(task, "automatic", False),
+            TransitionResult(False, error="integration_cancelled" if interrupted else "integration_command_failed"))
         state.busy = False
         cancelled = interrupted and outcome.error == "integration_cancelled"
         state.result = None if cancelled else outcome
@@ -1854,9 +1886,12 @@ class Controller(QObject):
             state.active_profile = profile_id
             state.active_process = outcome.process
             state.transition_from = None
+            state.automatic_replay_blocked.discard(profile_id)
         elif not cancelled or outcome.completed:
             state.active_profile = None
             state.active_process = None
+            if outcome.helper_transport_failed or outcome.completed:
+                state.automatic_replay_blocked.add(profile_id)
             if interrupted:
                 state.transition_from = None
         if interrupted:
@@ -1866,7 +1901,10 @@ class Controller(QObject):
             state.gate.dispatched(profile_id, self.clock(), outcome.success)
         if not outcome.success and not cancelled:
             self.notice = "profile_failed"
-            if not self.system_activity.paused and outcome.winerror in (5, 740):
+            if (automatic and not interrupted and not getattr(task, "elevation_retry", False) and not outcome.used_helper
+                    and outcome.completed == 0 and outcome.permission_denied_before_launch):
+                state.elevation_retry_profile = profile_id
+            if not self.system_activity.paused and outcome.permission_denied_before_launch:
                 self.elevation_needed.emit(integration_id)
         elif self.notice in {"profile_failed", "profile_unavailable", "integration_values_unavailable"}:
             self.notice = ""
