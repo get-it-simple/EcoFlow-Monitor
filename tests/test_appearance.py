@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
@@ -7,6 +8,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QStyle, QStyleOptionSlider
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor.adapters import reference_effects
@@ -72,7 +74,7 @@ def test_accent_refresh_preserves_open_dialog_drafts(tmp_path, qapp, monkeypatch
     monkeypatch.setattr(reference_effects, "get_accent_color", lambda: "#1259be")
     runtime = Application(tmp_path / "settings.json", native=False)
     dialog = SettingsWindow(runtime.controller, runtime.window)
-    module = runtime.controller.settings.integrations[0]
+    module = demo_integration()
     profile = ProfileDialog(module, module.profiles[0], dialog)
     try:
         dialog.tabs.setCurrentIndex(2)
@@ -111,6 +113,8 @@ def test_accent_refresh_preserves_open_dialog_drafts(tmp_path, qapp, monkeypatch
 def test_percent_sliders_save_reset_cancel_and_rules(settings_window):
     dialog = settings_window
     controller = dialog.controller
+    controller.apply_settings(replace(controller.settings, integrations=(demo_integration(),)))
+    dialog.load_draft()
     dialog.scale.slider.setValue(150)
     dialog.mini_scale.slider.setValue(125)
     dialog.mini_alpha.setValue(35)

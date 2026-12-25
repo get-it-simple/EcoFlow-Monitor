@@ -10,10 +10,12 @@ from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QMessageBox, QWidget
 import httpx
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import wait_until
 from qt_helpers import close_runtime
 
 from ecoflow_monitor.adapters.ecoflow import Credentials, Device, EcoFlowClient
+from ecoflow_monitor.adapters.integrations import IntegrationObservation
 from ecoflow_monitor.application import Application
 from ecoflow_monitor.controller import Controller
 from ecoflow_monitor.device_metadata import CapacitySampler, DeviceMetadataStore
@@ -273,9 +275,12 @@ def test_rotation_uses_day_utf8_bytes_and_preserves_unrelated_files(tmp_path):
 
 
 def test_two_integration_helpers_wait_for_uac_and_handshake(runtime, qapp, monkeypatch):
-    first = replace(runtime.controller.settings.integrations[0], enabled=True)
+    first = replace(demo_integration(), enabled=True)
     second = replace(first, id="second", label="Second integration")
     runtime.controller.apply_settings(replace(runtime.controller.settings, integrations=(first, second)))
+    for module in (first, second):
+        runtime.controller.integration_states[module.id].observation = IntegrationObservation(
+            "integration_ready", executable="sample.exe")
     submitted = []
     monkeypatch.setattr(runtime.controller, Controller._submit.__name__, lambda *args: submitted.append(args))
     runtime._offer_elevation(first.id)
@@ -509,7 +514,7 @@ def test_startup_confirmation_fits_wrapped_message(runtime, qapp, language, scal
     runtime.dashboard._scale = scale
     runtime.open_dashboard()
     message = i18n.t("startup_consent_description") + "\n\n" + "\n".join(
-        "• " + i18n.t(key).format(name="MSI Afterburner") for key in ("startup_onepassword", "startup_device_list", "startup_helper"))
+        "• " + i18n.t(key).format(name="Demo integration") for key in ("startup_onepassword", "startup_device_list", "startup_helper"))
     dialog = runtime._permission_prompt(runtime.dashboard, "startup_consent_title", message)
     try:
         dialog.show()
@@ -573,9 +578,10 @@ def test_connection_dialogs_render_with_long_names(runtime, qapp, monkeypatch, l
     from ecoflow_monitor import i18n
     monkeypatch.setattr(QScreen, "availableGeometry", lambda self: QRect(0, 0, 1920, 1200))
     controller = runtime.controller
-    module = replace(controller.settings.integrations[0], enabled=True, label="Synthetic integration with a descriptive name")
-    controller.settings = replace(controller.settings, serial="TEST", language=language, scale=scale, integrations=(module,),
-                                  widget=replace(controller.settings.widget, enabled=True, scale=scale, show_device_name=True))
+    module = replace(demo_integration(), enabled=True, label="Synthetic integration with a descriptive name")
+    controller.apply_settings(replace(controller.settings, serial="TEST", language=language, scale=scale, integrations=(module,),
+                                      widget=replace(controller.settings.widget, enabled=True, scale=scale, show_device_name=True)))
+    controller.integration_states[module.id].observation = IntegrationObservation("integration_ready", executable="sample.exe")
     controller.metadata.remember_name("TEST", "Домашня батарея / Home battery")
     controller.metadata.sampler("TEST").samples = [(2000 + offset, 1800000000 + offset) for offset in range(6)]
     i18n.setup(language)

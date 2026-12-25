@@ -5,6 +5,7 @@ from PySide6.QtCore import QPoint, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QLabel, QPushButton
 import pytest
+from integration_fixtures import demo_settings
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor import i18n
@@ -22,7 +23,7 @@ from ecoflow_monitor.ui.integrations import CommandDialog
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
-    instance = Application(tmp_path / "settings.json", native=False)
+    instance = Application(demo_settings(tmp_path / "settings.json"), native=False)
     yield instance
     close_runtime(instance, qapp)
     i18n.setup("en")

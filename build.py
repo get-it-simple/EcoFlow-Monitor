@@ -73,7 +73,6 @@ def main() -> None:
         "--specpath", str(ROOT / "build"), "--version-file", str(version_resource()),
         "--icon", str(ROOT / "ecoflow_monitor" / "ui" / "assets" / "app.ico"),
         "--collect-data", "ecoflow_monitor.i18n", "--collect-data", "ecoflow_monitor.ui",
-        "--collect-data", "ecoflow_monitor.integration_examples",
         "--collect-data", "ecoflow_monitor.profile_data",
         str(ROOT / "ecoflow_monitor" / "__main__.py"),
     ]

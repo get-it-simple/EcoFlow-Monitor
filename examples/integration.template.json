@@ -1,0 +1,15 @@
+{
+  "version": 1,
+  "id": "custom_cli",
+  "label": "",
+  "driver": "cli",
+  "enabled": false,
+  "auto_enabled": false,
+  "executable": "",
+  "allow_launch": false,
+  "conditions": [],
+  "mapping": [],
+  "profiles": [],
+  "application_rules": [],
+  "system_rules": []
+}

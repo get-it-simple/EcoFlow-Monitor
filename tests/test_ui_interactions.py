@@ -7,6 +7,7 @@ from PySide6.QtGui import QWindow
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QAbstractScrollArea, QApplication, QLabel, QWidget
 import pytest
+from integration_fixtures import demo_settings
 from qt_helpers import close_runtime
 
 from ecoflow_monitor import i18n
@@ -25,7 +26,7 @@ from ecoflow_monitor.ui.settings_window import SettingsWindow
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
-    instance = Application(tmp_path / "settings.json", native=False)
+    instance = Application(demo_settings(tmp_path / "settings.json"), native=False)
     yield instance
     close_runtime(instance, qapp)
 
@@ -329,6 +330,7 @@ def test_tray_checks_follow_visibility_actions_and_hotkeys(runtime, qapp):
 def test_helper_check_tracks_real_session_liveness_and_invalidates_edits(runtime: Application, monkeypatch):
     module = replace(runtime.controller.settings.integrations[0], enabled=True)
     runtime.controller.apply_settings(replace(runtime.controller.settings, integrations=(module,)))
+    runtime.controller.integration_states[module.id].observation = IntegrationObservation("integration_ready", executable="example.exe")
     runtime.native = True
     monkeypatch.setattr(HotkeyManager, "configure", lambda self, *args: [])
     runtime.preferences()

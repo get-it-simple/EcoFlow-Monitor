@@ -5,6 +5,7 @@ from PySide6.QtCore import QModelIndex, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QComboBox
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import close_runtime
 
 from ecoflow_monitor.application import Application
@@ -147,28 +148,28 @@ def test_mini_groups_fit_work_area_in_both_states(runtime, qapp, language, dock,
 
 def test_monitor_disclosure_retains_selection_and_resets_on_hide(runtime, qapp):
     controller = runtime.controller
-    first = replace(controller.settings.integrations[0], enabled=True)
+    first = replace(demo_integration(), enabled=True)
     second = replace(first, id="second", label="Second")
     controller.apply_settings(replace(controller.settings, integrations=(first, second)))
     window = runtime.window
     window.show()
-    assert window.monitoring.msi_section.isVisible()
+    assert window.monitoring.integration_section.isVisible()
     assert not window.monitoring.integration_selector.isVisible()
-    QTest.keyClick(window.monitoring.msi_section.header, Qt.Key.Key_Space)
+    QTest.keyClick(window.monitoring.integration_section.header, Qt.Key.Key_Space)
     qapp.processEvents()
     assert window.monitoring.integration_selector.isVisible()
     window.monitoring.integration_selector.setCurrentIndex(1)
     window.monitoring.profile_choice.setCurrentIndex(2)
-    window.monitoring.msi_section.set_expanded(False)
+    window.monitoring.integration_section.set_expanded(False)
     controller.changed.emit()
-    window.monitoring.msi_section.set_expanded(True)
+    window.monitoring.integration_section.set_expanded(True)
     assert window.monitoring.integration_selector.currentData() == second.id
     assert window.monitoring.profile_choice.currentIndex() == 2
     window.hide()
     window.show()
     assert not window.monitoring.integration_selector.isVisible()
     controller.apply_settings(replace(controller.settings, integrations=()))
-    assert window.monitoring.msi_section.isHidden()
+    assert window.monitoring.integration_section.isHidden()
 
 
 def test_settings_integrations_keep_draft_and_allow_empty_modules(settings_window, monkeypatch):

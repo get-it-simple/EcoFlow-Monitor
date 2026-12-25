@@ -15,10 +15,9 @@ def _profile_tokens(module: IntegrationDefinition) -> Iterator[tuple[str, str]]:
     yield t("integration_app_token"), "{app}"
     for command in module.mapping:
         yield command.label, "{cli:" + command.id + "}"
-    if module.driver == "cli":
-        for key in VALUE_UNITS:
-            label = t("integration_capacity_wh") if key == "capacity_wh" else metric_label(key)
-            yield label, "{value:" + key + "}"
+    for key in VALUE_UNITS:
+        label = t("integration_capacity_wh") if key == "capacity_wh" else metric_label(key)
+        yield label, "{value:" + key + "}"
 
 
 class ProfileTokenDialog(DesignDialog):

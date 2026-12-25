@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -5,7 +6,7 @@ from PySide6.QtCore import QObject, Qt, QTimer
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import QApplication, QMenu, QMessageBox, QSystemTrayIcon
 
-from ecoflow_monitor.adapters.hotkeys import HotkeyError, HotkeyIssue, HotkeyManager, validate_bindings
+from ecoflow_monitor.adapters.hotkeys import HotkeyError, HotkeyIssue, HotkeyManager, effective_assignments, validate_bindings
 from ecoflow_monitor.adapters.accent import AccentWatcher
 from ecoflow_monitor.adapters.motion import MotionPreference
 from ecoflow_monitor.adapters.process_events import ProcessExitNotifications, duplicate_wait_handle
@@ -13,7 +14,9 @@ from ecoflow_monitor.adapters.system_activity import SystemActivityWatcher
 from ecoflow_monitor.adapters.windows import activate_window
 from ecoflow_monitor.controller import Controller
 from ecoflow_monitor.i18n import t
-from ecoflow_monitor.settings import SettingsStore
+from ecoflow_monitor.integrations import hotkey_actions
+from ecoflow_monitor.settings import AppSettings, SettingsStore
+from ecoflow_monitor.system_activity import ActivityCancelled
 from ecoflow_monitor.ui.common import app_icon, elevation_prompt, font_family
 from ecoflow_monitor.ui.adaptive_widget import AdaptiveWidget
 from ecoflow_monitor.ui.motion import motion_driver
@@ -65,6 +68,7 @@ class Application(QObject):
         self.hotkeys.triggered.connect(self.hotkey)
         self._dialog = self.dashboard
         self._stopped = False
+        self._exit_requested = False
         self._started = False
         self._hotkey_notice = ""
         self._hotkey_signature = None
@@ -160,8 +164,8 @@ class Application(QObject):
         self._elevation_checked.clear()
         enabled = {module.id: replace(module, auto_enabled=False)
                    for module in self.controller.settings.integrations if module.enabled}
-        self._elevation_prompted = {identity: module for identity, module in self._elevation_prompted.items()
-                                   if enabled.get(identity) == module}
+        self._elevation_prompted = {identity: target for identity, target in self._elevation_prompted.items()
+                                   if enabled.get(identity) == target[0]}
         self.menu.clear()
         self.monitor_action = self.menu.addAction(t("open_dashboard"))
         self.monitor_action.setCheckable(True)
@@ -192,14 +196,18 @@ class Application(QObject):
                     action.setCheckable(True)
                     self._helper_actions[module.id] = action
         self.menu.addSeparator()
-        self.menu.addAction(t("exit"), self.app.quit)
+        self.menu.addAction(t("exit"), self.request_exit)
         self.tray.setToolTip(t("app_title"))
-        enabled_actions = self._enabled_hotkey_actions(self.controller.settings)
-        signature = (self.controller.settings.hotkeys, frozenset(enabled_actions), self.controller.settings.language)
-        if self.native and signature != self._hotkey_signature:
-            self._hotkey_signature = signature
-            failures = self.hotkeys.configure(self.controller.settings.hotkeys, enabled_actions)
-            self._hotkey_notice = self._registration_error(failures, self.controller.settings) if failures else ""
+        settings = self.controller.settings
+        enabled_actions = self._enabled_hotkey_actions(settings)
+        signature = effective_assignments(settings.hotkeys, enabled_actions)
+        if self.native:
+            if signature != self._hotkey_signature:
+                self._hotkey_signature = signature
+                failures = self.hotkeys.configure(settings.hotkeys, enabled_actions)
+                self._hotkey_notice = self._registration_error(failures, settings) if failures else ""
+            elif self.hotkeys.issues:
+                self._hotkey_notice = hotkey_error_text(HotkeyError(self.hotkeys.issues), settings.integrations)
         recovery = next((binding for binding in self.controller.settings.hotkeys if binding.action == "recover_widgets"), None)
         ready = self.native and self.tray.isVisible() and recovery is not None and recovery.enabled and bool(recovery.combo) and "recover_widgets" in self.hotkeys._bindings.values()
         if self._started and not ready and self.controller.settings.widget.overlay.click_through:
@@ -228,10 +236,11 @@ class Application(QObject):
         for module in self.controller.settings.integrations:
             action = self._helper_actions.get(module.id)
             if action is not None:
-                ready = adapter.helper_ready(module)
+                observation = self.controller.integration_states[module.id].observation
+                ready = observation.ready and adapter.helper_ready(module, observation.executable)
                 action.setChecked(ready)
-                action.setEnabled(not ready and "elevate:" + module.id not in self.controller._active)
-                if ready and self._helper_exits is not None and hasattr(adapter, "helper_handle") and (handle := adapter.helper_handle(module)):
+                action.setEnabled(observation.ready and not ready and "elevate:" + module.id not in self.controller._active)
+                if ready and self._helper_exits is not None and hasattr(adapter, "helper_handle") and (handle := adapter.helper_handle(module, observation.executable)):
                     handles.add(handle)
         if self._helper_exits is not None:
             self._helper_exits.reconcile(handles, duplicate_wait_handle)
@@ -246,16 +255,17 @@ class Application(QObject):
         from ecoflow_monitor.adapters.elevation_windows import requires_administrator
         for module in self.controller.settings.integrations:
             observation = self.controller.integration_states[module.id].observation
-            if not module.enabled:
+            if not module.enabled or not observation.ready:
                 self._elevation_checked.pop(module.id, None)
                 self._elevation_prompted.pop(module.id, None)
                 continue
             module = replace(module, auto_enabled=False)
-            if not observation.ready or self._elevation_checked.get(module.id) == module:
+            target = (module, observation.executable)
+            if self._elevation_checked.get(module.id) == target or "elevation_check:" + module.id in self.controller._active:
                 continue
-            self._elevation_checked[module.id] = module
+            self._elevation_checked[module.id] = target
             def check(path=observation.executable):
-                return requires_administrator(path, Path(path).stat().st_mtime_ns)
+                return path if requires_administrator(path, Path(path).stat().st_mtime_ns) else None
             self.controller._submit("elevation_check:" + module.id, check)
 
     def _queue_elevation(self, identity):
@@ -268,27 +278,37 @@ class Application(QObject):
         module = next((item for item in self.controller.settings.integrations if item.id == identity and item.enabled), None)
         if module is None:
             return
-        if self.controller.integration_adapter.helper_ready(module):
+        observation = self.controller.integration_states[identity].observation
+        executable = observation.executable
+        if not observation.ready or self.controller.integration_adapter.helper_ready(module, executable):
             return
         module = replace(module, auto_enabled=False)
-        if automatic and self._elevation_prompted.get(identity) == module:
+        target = (module, executable)
+        if automatic and self._elevation_prompted.get(identity) == target:
             return
         if "elevate:" + identity in self.controller._active:
             return
-        self._elevation_prompted[identity] = module
+        self._elevation_prompted[identity] = target
         def valid():
             current = next((item for item in self.controller.settings.integrations if item.id == identity and item.enabled), None)
+            state = self.controller.integration_states.get(identity)
             return (not self._stopped and current is not None and replace(current, auto_enabled=False) == module
-                    and not self.controller.integration_adapter.helper_ready(current))
+                    and state is not None and state.observation.ready and state.observation.executable == executable
+                    and not self.controller.integration_adapter.helper_ready(current, executable))
         def accepted(done):
             if not valid() or self.controller.system_activity.paused:
                 done()
                 return
             epoch = self.controller._activity_epoch
+            generation = self.controller._generation
             def current():
-                return valid() and not self.controller.system_activity.paused and epoch == self.controller._activity_epoch
-            self.controller._submit("elevate:" + identity,
-                                    lambda: self.controller.integration_adapter.start_elevated(module, current) if current() else None)
+                return (valid() and not self.controller.system_activity.paused and epoch == self.controller._activity_epoch
+                        and generation == self.controller._generation)
+            def start():
+                if not current():
+                    raise ActivityCancelled()
+                return self.controller.integration_adapter.start_elevated(module, current, executable=executable)
+            self.controller._submit("elevate:" + identity, start)
             self._sync_menu()
         self.confirmations.enqueue(ConfirmationRequest("elevate:" + identity,
                                                       lambda owner: elevation_prompt(owner, module.label), accepted, valid))
@@ -412,59 +432,90 @@ class Application(QObject):
         self.window.apply_appearance()
         self.widget.refresh()
 
-    def preflight_settings(self, settings):
+    def preflight_settings(self, settings: AppSettings) -> Callable[[], None]:
+        settings.validate()
         previous = self.controller.settings
         validate_bindings(settings.hotkeys)
-        actions = self._enabled_hotkey_actions(settings)
         wants_passthrough = settings.widget.overlay.click_through
         if wants_passthrough and (not self.native or not self.tray.isVisible()):
             raise ValueError("click_through_unavailable")
         binding = next((item for item in settings.hotkeys if item.action == "recover_widgets"), None)
         if wants_passthrough and (binding is None or not binding.enabled or not binding.combo):
             raise ValueError("click_through_unavailable")
-        old_modules = {(module.id, tuple(profile.id for profile in module.profiles)) for module in previous.integrations if module.enabled}
-        new_modules = {(module.id, tuple(profile.id for profile in module.profiles)) for module in settings.integrations if module.enabled}
-        registration_changed = set(settings.hotkeys) != set(previous.hotkeys) or old_modules != new_modules
-        needs_recovery = settings.widget.overlay.click_through and not previous.widget.overlay.click_through
-        configured = self.native and (registration_changed or needs_recovery)
-        if configured:
-            failures = self.hotkeys.configure(settings.hotkeys, actions)
-            if failures:
-                raise self._hotkey_error(failures, settings)
-        if wants_passthrough and "recover_widgets" not in self.hotkeys._bindings.values():
-            if configured:
-                self.hotkeys.configure(previous.hotkeys, self._enabled_hotkey_actions(previous))
-            raise ValueError("click_through_unavailable")
+        needs_recovery = wants_passthrough and not previous.widget.overlay.click_through
+        hotkey_rollback = self._stage_hotkeys(previous, settings, needs_recovery) if self.native else None
         startup_rollback = None
-        if settings.start_with_windows != previous.start_with_windows:
-            from ecoflow_monitor.adapters.startup import WindowsStartup, available
+
+        def rollback():
             try:
+                if startup_rollback is not None:
+                    startup_rollback()
+            finally:
+                if hotkey_rollback is not None:
+                    hotkey_rollback()
+
+        try:
+            if wants_passthrough and "recover_widgets" not in self.hotkeys._bindings.values():
+                raise ValueError("click_through_unavailable")
+            if settings.start_with_windows != previous.start_with_windows:
+                from ecoflow_monitor.adapters.startup import WindowsStartup, available
                 if not self.native or not available():
                     raise ValueError("startup_packaged_only")
-                startup_rollback = WindowsStartup().configure(settings.start_with_windows)
-            except OSError as error:
-                if configured:
-                    self.hotkeys.configure(previous.hotkeys, self._enabled_hotkey_actions(previous))
-                raise OSError("startup_registration_failed") from error
-            except ValueError:
-                if configured:
-                    self.hotkeys.configure(previous.hotkeys, self._enabled_hotkey_actions(previous))
-                raise
+                try:
+                    startup_rollback = WindowsStartup().configure(settings.start_with_windows)
+                except OSError as error:
+                    raise OSError("startup_registration_failed") from error
+        except (OSError, ValueError):
+            try:
+                rollback()
+            except (OSError, ValueError) as error:
+                raise OSError("settings_rollback_failed") from error
+            raise
+        return rollback
+
+    def _stage_hotkeys(self, previous: AppSettings, settings: AppSettings, needs_recovery: bool) -> Callable[[], None]:
+        actions = self._enabled_hotkey_actions(settings)
+        previous_actions = self._enabled_hotkey_actions(previous)
+        old = effective_assignments(previous.hotkeys, previous_actions)
+        requested = effective_assignments(settings.hotkeys, actions)
+        registered = self.hotkeys.registered_assignments()
+        reconfigure = requested != old or (needs_recovery and registered.get("recover_widgets") != requested.get("recover_widgets"))
+        signature, issues, notice = self._hotkey_signature, self.hotkeys.issues, self._hotkey_notice
+        registered_before = tuple(binding for binding in previous.hotkeys
+                                  if binding.action in registered and registered[binding.action] == old.get(binding.action))
+        if reconfigure:
+            to_register = tuple(binding for binding in settings.hotkeys if binding.action in requested and (
+                requested[binding.action] != old.get(binding.action) or binding.action in registered
+                or (needs_recovery and binding.action == "recover_widgets")))
+            failures = self.hotkeys.configure(to_register, actions)
+            if failures:
+                error = self._hotkey_error(failures, settings)
+                self.hotkeys.issues = issues
+                raise error
+            attempted = {binding.action for binding in to_register}
+            retained_issues = tuple(issue for issue in issues if issue.action in requested
+                                    and requested[issue.action] == old.get(issue.action)
+                                    and issue.action not in attempted)
+            self.hotkeys.issues = retained_issues
+            self._hotkey_notice = hotkey_error_text(HotkeyError(retained_issues), settings.integrations) if retained_issues else ""
+        self._hotkey_signature = requested
+
         def rollback():
-            if startup_rollback is not None:
-                startup_rollback()
-            if configured:
-                self.hotkeys.configure(previous.hotkeys, self._enabled_hotkey_actions(previous))
+            try:
+                if reconfigure:
+                    failures = self.hotkeys.configure(registered_before, previous_actions)
+                    if failures:
+                        raise self._hotkey_error(failures, previous)
+            finally:
+                self._hotkey_signature = signature
+                self.hotkeys.issues = issues
+                self._hotkey_notice = notice
+
         return rollback
 
     @staticmethod
-    def _enabled_hotkey_actions(settings):
-        actions = {"toggle_monitor", "toggle_mini", "open_dashboard", "recover_widgets", "toggle_main"}
-        for module in settings.integrations:
-            if module.enabled:
-                actions.add("auto:" + module.id)
-                actions.update("profile:" + module.id + ":" + profile.id for profile in module.profiles)
-        return actions
+    def _enabled_hotkey_actions(settings: AppSettings) -> set[str]:
+        return set(hotkey_actions(tuple(module for module in settings.integrations if module.enabled)))
 
     def _hotkey_error(self, failures, settings):
         issues = self.hotkeys.issues or tuple(HotkeyIssue(action, next((binding.combo for binding in settings.hotkeys if binding.action == action), ""), "hotkey_registration_failed") for action in failures)
@@ -496,6 +547,17 @@ class Application(QObject):
 
     def recover_widgets(self):
         self.controller.update_widget(overlay=replace(self.controller.settings.widget.overlay, click_through=False), overlay_fields=("click_through",))
+
+    def request_exit(self):
+        if self._stopped or self._exit_requested:
+            return
+        self._exit_requested = True
+        try:
+            if self.dashboard.confirm_close():
+                self.stop()
+                self.app.exit(0)
+        finally:
+            self._exit_requested = False
 
     def stop(self):
         if self._stopped:

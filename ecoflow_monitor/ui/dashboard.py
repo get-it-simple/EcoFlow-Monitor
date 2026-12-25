@@ -1,6 +1,6 @@
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QScrollArea, QToolButton, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QApplication, QFrame, QHBoxLayout, QLabel, QMenu, QMessageBox, QScrollArea, QToolButton, QVBoxLayout, QWidget
 
 from ecoflow_monitor.ui.common import ScreenTracker, clamp_window, effective_scale, scaled_font
 from ecoflow_monitor.ui.components import Navigation, StatusBadge, TitleBar
@@ -341,7 +341,7 @@ class Dashboard(SettingsWindow):
     def hideEvent(self, event):
         super().hideEvent(event)
         self.monitoring.close_integration_history()
-        self.monitoring.msi_section.set_expanded(False)
+        self.monitoring.integration_section.set_expanded(False)
         self.visibility_changed.emit(False)
 
     def keyPressEvent(self, event):
@@ -366,14 +366,10 @@ class Dashboard(SettingsWindow):
         self.error_label.clear()
         self._draft_changed()
 
-    def closeEvent(self, event):
-        self.device_profiles.cancel_station_setup()
-        if self._quitting:
-            event.accept()
-            return
+    def confirm_close(self) -> bool:
         self._draft_changed()
         if self._dirty:
-            prompt = QMessageBox(self)
+            prompt = QMessageBox(QApplication.activeModalWidget() or self)
             prompt.setWindowTitle(t("unsaved_title"))
             prompt.setText(t("unsaved_message"))
             save = prompt.addButton(t("save"), QMessageBox.ButtonRole.AcceptRole)
@@ -386,12 +382,18 @@ class Dashboard(SettingsWindow):
             if selected is save:
                 self.save()
                 self._draft_changed()
-                if self._dirty:
-                    event.ignore()
-                    return
-            elif selected is not discard:
-                event.ignore()
-                return
+                return not self._dirty
+            return selected is discard
+        return True
+
+    def closeEvent(self, event):
+        self.device_profiles.cancel_station_setup()
+        if self._quitting:
+            event.accept()
+            return
+        if not self.confirm_close():
+            event.ignore()
+            return
         self.preview_changed.emit(None)
         self.load_draft()
         self._close_credentials()

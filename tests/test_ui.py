@@ -7,6 +7,7 @@ import time
 from PySide6.QtCore import QObject, QPoint, Qt
 from PySide6.QtTest import QTest
 import pytest
+from integration_fixtures import demo_integration, demo_settings
 from qt_helpers import NoCredentials, close_runtime, flush_deletions
 
 from ecoflow_monitor import i18n
@@ -63,10 +64,10 @@ def test_remaining_time_switches_between_charge_limit_and_runtime(runtime, qapp)
 @pytest.mark.parametrize("conditions", [("input", "soc"), ("soc",), ("input",), ()])
 @pytest.mark.design
 def test_system_rule_fields_fill_available_table_width(qapp, conditions):
-    from ecoflow_monitor.integrations import IntegrationRule, afterburner_example
+    from ecoflow_monitor.integrations import IntegrationRule
     from ecoflow_monitor.ui.rules import RulesEditor
     editor = RulesEditor(False)
-    profiles = afterburner_example().profiles
+    profiles = demo_integration().profiles
     editor.configure(profiles, conditions)
     editor.append(IntegrationRule("example", profiles[0].id, min_soc=20, max_soc=80))
     expected = editor.rules()
@@ -181,6 +182,7 @@ def test_settings_initial_size_fits_content_or_scrolls(runtime, qapp, language, 
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
+    demo_settings(tmp_path / "settings.json")
     controller = Controller(SettingsStore(tmp_path / "settings.json"), NoCredentials())
     instance = Application(controller.store.path, native=False, controller=controller)
     yield instance
@@ -188,8 +190,8 @@ def runtime(tmp_path, qapp):
     i18n.setup("en")
 
 
-def test_initial_view_hides_msi_and_displays_unknown_data(runtime):
-    assert runtime.window.monitoring.msi_section.isHidden()
+def test_initial_view_hides_disabled_integrations_and_displays_unknown_data(runtime):
+    assert runtime.window.monitoring.integration_section.isHidden()
     assert all("—" in readout.display_text() for readout in runtime.window.monitoring.limits.readouts)
     assert metric_text(runtime.controller, "input_power") == "—"
     assert "No successful update" in status_tooltip(runtime.controller)
@@ -379,7 +381,7 @@ def test_settings_sections_expand_without_overlapping_rows(runtime, qapp, langua
     fields = [field for name, (field, _, _) in dialog.hotkey_rows.items() if ":" in name]
     for above, below in zip(fields, fields[1:]):
         assert above.geometry().bottom() < below.geometry().top()
-    name = "profile:afterburner:profile_3"
+    name = "profile:demo:profile_3"
     dialog.hotkey_rows[name][1].set_combo("ctrl+shift+num3")
     section.set_expanded(False)
     dialog._refresh_hotkeys()
@@ -425,6 +427,7 @@ def test_helper_requires_consent_and_does_not_repeat_on_auto_toggle(runtime, qap
     from PySide6.QtWidgets import QMessageBox
     module = replace(runtime.controller.settings.integrations[0], enabled=True)
     runtime.controller.apply_settings(replace(runtime.controller.settings, integrations=(module,)))
+    runtime.controller.integration_states[module.id].observation = IntegrationObservation("integration_ready", executable="sample.exe")
     submitted = []
     prompts = []
     monkeypatch.setattr(Controller, "_submit", lambda self, *args: submitted.append(args))
@@ -454,6 +457,7 @@ def test_helper_consent_stays_above_monitor_and_active_settings(runtime, qapp, m
     from PySide6.QtWidgets import QMessageBox
     module = replace(runtime.controller.settings.integrations[0], enabled=True)
     runtime.controller.apply_settings(replace(runtime.controller.settings, integrations=(module,)))
+    runtime.controller.integration_states[module.id].observation = IntegrationObservation("integration_ready", executable="sample.exe")
     submitted = []
     monkeypatch.setattr(Controller, "_submit", lambda self, *args: submitted.append(args))
     runtime.window.startup()
@@ -495,28 +499,28 @@ def test_settings_are_drafts_and_reset_does_not_apply(settings_window):
 
 def test_settings_save_merges_background_auto_change(settings_controller, qapp):
     controller = settings_controller
-    controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True),)))
+    controller.apply_settings(replace(controller.settings, integrations=(replace(demo_integration(), enabled=True, auto_enabled=True),)))
     dialog = SettingsWindow(controller)
     try:
         dialog.scale.setValue(150)
-        controller.set_auto("afterburner", False)
+        controller.set_auto("demo", False)
         dialog.save()
-        assert controller.settings.scale == 1.5 and controller.module("afterburner").auto_enabled is False
+        assert controller.settings.scale == 1.5 and controller.module("demo").auto_enabled is False
         assert controller.store.load().scale == 1.5
     finally:
         dialog.deleteLater()
         flush_deletions(qapp)
 
 
-def test_msi_enable_reveals_only_draft_controls_until_save(runtime):
+def test_integration_enable_reveals_only_draft_controls_until_save(runtime):
     dialog = SettingsWindow(runtime.controller, runtime.window)
     assert not dialog.integrations_editor.enabled.isChecked()
     dialog.integrations_editor.enabled.setChecked(True)
     assert dialog.integrations_editor.enabled.isChecked()
-    assert runtime.controller.module("afterburner").enabled is False
+    assert runtime.controller.module("demo").enabled is False
     dialog.save()
-    assert runtime.controller.module("afterburner").enabled is True
-    assert not runtime.window.monitoring.msi_section.isHidden()
+    assert runtime.controller.module("demo").enabled is True
+    assert not runtime.window.monitoring.integration_section.isHidden()
     dialog.deleteLater()
 
 
@@ -550,8 +554,8 @@ def test_flow_animation_stops_when_hidden_or_stale(runtime, qapp):
 def test_requested_profile_is_not_shown_as_confirmed(runtime):
     controller = runtime.controller
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True),)))
-    controller.integration_states["afterburner"].observation = IntegrationObservation("integration_ready")
-    controller.integration_states["afterburner"].requested_profile = "profile_3"
+    controller.integration_states["demo"].observation = IntegrationObservation("integration_ready")
+    controller.integration_states["demo"].requested_profile = "profile_3"
     runtime.window.refresh()
     assert "Requested profile: Profile 3" in runtime.window.monitoring.notifications.toolTip()
     assert "Current profile" not in runtime.window.monitoring.notifications.toolTip()
@@ -565,7 +569,7 @@ def test_requested_profile_is_not_shown_as_confirmed(runtime):
 def test_cli_result_is_shown_without_claiming_observed_gpu_state(runtime, result, expected):
     controller = runtime.controller
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True),)))
-    state = controller.integration_states["afterburner"]
+    state = controller.integration_states["demo"]
     state.observation = IntegrationObservation("integration_ready")
     state.requested_profile = "profile_5"
     state.result = result
@@ -647,11 +651,11 @@ def test_saved_scaled_geometry_is_not_scaled_again_on_startup(tmp_path, qapp, mo
 
 
 @pytest.mark.design
-def test_first_msi_enable_fits_two_line_profile_controls(runtime, qapp):
+def test_first_integration_enable_fits_two_line_profile_controls(runtime, qapp):
     runtime.controller.apply_settings(replace(runtime.controller.settings, integrations=(replace(runtime.controller.settings.integrations[0], enabled=True),)))
     runtime.open_dashboard()
     page = runtime.dashboard.monitoring
-    page.msi_section.set_expanded(True)
+    page.integration_section.set_expanded(True)
     qapp.processEvents()
     assert page.integration_selector.isVisible()
     assert page.auto_toggle.accessibleName() == i18n.t("automatic_mode")
@@ -661,11 +665,11 @@ def test_first_msi_enable_fits_two_line_profile_controls(runtime, qapp):
 
 @pytest.mark.parametrize("enabled,opacity,alpha", [(True, 140 / 255, 140), (False, 0.25, 255), (True, 0, 0), (True, 0.25, 64), (True, 1, 255)])
 @pytest.mark.design
-def test_monitor_background_rendering_includes_scroll_and_msi_containers(runtime, qapp, enabled, opacity, alpha):
+def test_monitor_background_rendering_includes_scroll_and_integration_containers(runtime, qapp, enabled, opacity, alpha):
     runtime.controller.apply_settings(replace(runtime.controller.settings, widget=replace(runtime.controller.settings.widget, opacity=opacity), transparency=enabled, integrations=(replace(runtime.controller.settings.integrations[0], enabled=True),)))
     runtime.open_dashboard()
     window = runtime.dashboard
-    window.monitoring.msi_section.set_expanded(True)
+    window.monitoring.integration_section.set_expanded(True)
     qapp.processEvents()
     image = window.grab().toImage()
     assert window.windowOpacity() == 1

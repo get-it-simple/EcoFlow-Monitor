@@ -113,7 +113,7 @@ class MonitoringPage(QWidget):
         self.open_mini_button = action(t("open_mini_widget"), open_mini)
         bottom.addWidget(self.open_mini_button)
         self.box.addLayout(bottom)
-        self.msi_section = CollapsibleSection(t("integrations"), self)
+        self.integration_section = CollapsibleSection(t("integrations"), self)
         self.integration_selector = QComboBox()
         self.integration_selector.setAccessibleName(t("integrations"))
         self.integration_selector.currentIndexChanged.connect(self.refresh_integrations)
@@ -126,12 +126,12 @@ class MonitoringPage(QWidget):
         self.history_button.setIcon(QIcon(icon_path("message_history")))
         self.history_button.clicked.connect(self.open_integration_history)
         integration_row.addWidget(self.history_button)
-        self.msi_section.content.addLayout(integration_row)
+        self.integration_section.content.addLayout(integration_row)
         self.history_dialog: IntegrationHistoryWindow | None = None
         controller.integration_history_changed.connect(self.refresh_integration_history)
         self.auto_toggle = Switch(t("automatic_mode"))
         self.auto_toggle.toggled.connect(self.set_auto)
-        self.msi_section.content.addWidget(SettingRow(t("automatic_mode"), self.auto_toggle))
+        self.integration_section.content.addWidget(SettingRow(t("automatic_mode"), self.auto_toggle))
         profile_row = QHBoxLayout()
         self.profile_choice = QComboBox()
         self.profile_choice.setAccessibleName(t("integration_profiles"))
@@ -139,8 +139,8 @@ class MonitoringPage(QWidget):
         profile_row.addWidget(self.profile_choice, 1)
         self.apply_profile = action(t("integration_apply"), self.request_profile)
         profile_row.addWidget(self.apply_profile)
-        self.msi_section.content.addLayout(profile_row)
-        self.box.addWidget(self.msi_section)
+        self.integration_section.content.addLayout(profile_row)
+        self.box.addWidget(self.integration_section)
         self.box.addStretch()
         self._columns = None
         self._reflow_timer = QTimer(self)
@@ -327,7 +327,7 @@ class MonitoringPage(QWidget):
 
     def refresh_integrations(self):
         modules = tuple(module for module in self.controller.settings.integrations if module.enabled)
-        self.msi_section.setVisible(bool(modules))
+        self.integration_section.setVisible(bool(modules))
         choices = tuple((module.id, module.label) for module in modules)
         existing = tuple((self.integration_selector.itemData(index), self.integration_selector.itemText(index)) for index in range(self.integration_selector.count()))
         if choices != existing:

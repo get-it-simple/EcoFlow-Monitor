@@ -10,6 +10,7 @@ from PySide6.QtCore import QEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QScrollArea
 import pytest
+from integration_fixtures import demo_settings
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor.adapters import hotkeys
@@ -22,18 +23,18 @@ from ecoflow_monitor.ui.settings_window import SettingsWindow
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
-    instance = Application(tmp_path / "settings.json", native=False)
+    instance = Application(demo_settings(tmp_path / "settings.json"), native=False)
     yield instance
     close_runtime(instance, qapp)
 
 
 @pytest.mark.parametrize("language", ["en", "uk"])
-@pytest.mark.parametrize("msi", [False, True])
+@pytest.mark.parametrize("integration_enabled", [False, True])
 @pytest.mark.design
-def test_repeated_scaling_keeps_all_monitor_content_visible(runtime, qapp, language, msi):
+def test_repeated_scaling_keeps_all_monitor_content_visible(runtime, qapp, language, integration_enabled):
     controller = runtime.controller
     window = runtime.dashboard
-    controller.apply_settings(replace(controller.settings, language=language, integrations=(replace(controller.settings.integrations[0], enabled=msi),)))
+    controller.apply_settings(replace(controller.settings, language=language, integrations=(replace(controller.settings.integrations[0], enabled=integration_enabled),)))
     window.show()
     for scale in (0.5, 1, 2, 3, 0.5, 3, 1):
         controller.apply_settings(replace(controller.settings, scale=scale))
@@ -45,7 +46,7 @@ def test_repeated_scaling_keeps_all_monitor_content_visible(runtime, qapp, langu
         page = window.tabs.widget(0)
         wait_until(qapp, lambda: page.widget().height() >= page.widget().minimumSizeHint().height())
         page.verticalScrollBar().setValue(page.verticalScrollBar().maximum())
-        assert window.monitoring.msi_section.isHidden() is (not msi)
+        assert window.monitoring.integration_section.isHidden() is (not integration_enabled)
 
 
 @pytest.mark.design
@@ -114,17 +115,17 @@ def test_hotkey_editor_keeps_reference_capture_selection_and_clear(qapp):
 def test_hotkey_rows_are_drafts_and_follow_msi_visibility(runtime):
     dialog = SettingsWindow(runtime.controller, runtime.window)
     try:
-        field, editor, enabled = dialog.hotkey_rows["profile:afterburner:profile_3"]
+        field, editor, enabled = dialog.hotkey_rows["profile:demo:profile_3"]
         assert field.isHidden()
         dialog.integrations_editor.enabled.setChecked(True)
-        field, editor, enabled = dialog.hotkey_rows["profile:afterburner:profile_3"]
+        field, editor, enabled = dialog.hotkey_rows["profile:demo:profile_3"]
         assert not field.isHidden()
         editor.set_combo("ctrl+shift+num3")
         enabled.setChecked(True)
-        assert not any(binding.enabled for binding in runtime.controller.settings.hotkeys if binding.action == "profile:afterburner:profile_3")
+        assert not any(binding.enabled for binding in runtime.controller.settings.hotkeys if binding.action == "profile:demo:profile_3")
         dialog.save()
-        binding = next(item for item in runtime.controller.store.load().hotkeys if item.action == "profile:afterburner:profile_3")
-        assert binding == HotkeyBinding("profile:afterburner:profile_3", "ctrl+shift+num3", True)
+        binding = next(item for item in runtime.controller.store.load().hotkeys if item.action == "profile:demo:profile_3")
+        assert binding == HotkeyBinding("profile:demo:profile_3", "ctrl+shift+num3", True)
     finally:
         dialog.deleteLater()
 
@@ -182,7 +183,7 @@ def test_geometry_preference_updates_do_not_reload_global_hotkeys(runtime, monke
     runtime.controller.update_preferences(widget=replace(runtime.controller.settings.widget, geometry=(10, 10, 600, 700)))
     assert len(calls) == 1
     runtime.controller.update_preferences(integrations=(replace(runtime.controller.settings.integrations[0], enabled=True),))
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 @pytest.mark.design
