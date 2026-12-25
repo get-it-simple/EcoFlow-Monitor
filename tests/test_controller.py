@@ -51,6 +51,10 @@ def wait_until(qapp, condition):
     wait_for_condition(qapp, condition, timeout=4000)
 
 
+def wait_for_first_mqtt_deadline(qapp, controller, streams):
+    wait_until(qapp, lambda: len(streams) == 1 and controller._mqtt_session.deadline < float("inf"))
+
+
 @pytest.fixture
 def controller(tmp_path, qapp):
     instance = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), FakeIntegrationAdapter())
@@ -130,7 +134,7 @@ def mqtt_monitor(controller, request, mqtt_certification_responses):
 def test_mqtt_push_stops_polling_and_recovers_after_https_fallback(controller, mqtt_monitor, qapp):
     now, requests, streams, waiting_https, release_https = mqtt_monitor
     controller.refresh()
-    wait_until(qapp, lambda: len(streams) == 1)
+    wait_for_first_mqtt_deadline(qapp, controller, streams)
     assert controller.telemetry_source == "waiting_mqtt"
     now[0] += 119
     reports = streams[0][0]
@@ -258,7 +262,7 @@ def test_mqtt_fallback_logs_the_attempt_and_correlates_recovery(controller, mqtt
     with DiagnosticLog(path) as log:
         log.configure("normal")
         controller.refresh()
-        wait_until(qapp, lambda: len(streams) == 1)
+        wait_for_first_mqtt_deadline(qapp, controller, streams)
         if reason == "first_report_timeout":
             now[0] += 120
             controller.tick()
@@ -301,7 +305,7 @@ def test_mqtt_fallback_logs_the_attempt_and_correlates_recovery(controller, mqtt
 def test_mqtt_timeout_staleness_and_pause_reject_old_session_reports(controller, mqtt_monitor, qapp):
     now, requests, streams, waiting_https, release_https = mqtt_monitor
     controller.refresh()
-    wait_until(qapp, lambda: len(streams) == 1)
+    wait_for_first_mqtt_deadline(qapp, controller, streams)
     now[0] += 119
     controller.tick()
     assert controller.telemetry_source == "waiting_mqtt" and not streams[0][1].is_set()
