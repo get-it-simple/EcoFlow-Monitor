@@ -54,6 +54,7 @@ class Application(QObject):
         self.main = self.mini = self.widget
         self.dashboard = Dashboard(self.controller, lambda: self.controller.update_widget(enabled=True), debug=debug)
         self.window = self.dashboard
+        self.motion_driver.control_surfaces((self.dashboard, self.widget))
         self.confirmations = ConfirmationCoordinator(self.dashboard, self)
         self.controller.interactions = self.confirmations
         self.controller.task_finished.connect(self.confirmations.finish)

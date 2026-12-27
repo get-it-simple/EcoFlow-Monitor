@@ -126,8 +126,10 @@ saved appearance. Drafts remain available when switching dashboard pages.
 Turn off **Animations** in Appearance to stop energy waves, status motion and
 animated value transitions everywhere. Windows animation preferences are also
 respected. Animation timing follows elapsed time; heavy load can reduce the number
-of displayed frames without slowing the cycle. Clear allows a faint decorative
-wave while keeping its base background at 0%.
+of displayed frames without slowing the cycle. Animations pause automatically
+when neither the dashboard nor widget is visible (a minimized dashboard counts
+as unavailable) and resume when either window is visible, if preferences allow.
+Clear allows a faint decorative wave while keeping its base background at 0%.
 
 Enable an optional charge limit with its checkbox, or disable it to leave the
 limit unset. Manual limits are local fallback values and never change the station.

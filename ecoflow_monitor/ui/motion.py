@@ -21,6 +21,7 @@ class MotionDriver(QObject):
         self._stopped = False
         self._visibility_pending = False
         self._views = weakref.WeakSet()
+        self._controlled_surfaces = None
         self.roles = {key: RoleTransition() for key in ("battery", "input", "output", "balance", "ac", "dc")}
         self.values = {key: ValueTransition() for key in ("soc", "input_share")}
         self.error_started = None
@@ -44,8 +45,7 @@ class MotionDriver(QObject):
         if self._stopped:
             return
         now = self.now()
-        enabled = (not self.controller.system_activity.paused and self.controller.ui_settings.animations
-                   and QApplication.instance().property("system_animations") is not False)
+        enabled = self._motion_allowed()
         key = (self.controller.motion_telemetry, self.controller.connection, self.controller.fresh)
         if key != self._key:
             self.state = derive_motion(*key, self.state.mode, MOTION["powerThresholds"])
@@ -68,6 +68,21 @@ class MotionDriver(QObject):
             else:
                 self._views.discard(view)
         self.schedule()
+
+    def control_surfaces(self, surfaces):
+        self._controlled_surfaces = weakref.WeakSet(surfaces)
+        self.refresh()
+
+    def _surfaces_visible(self):
+        if self._controlled_surfaces is None:
+            return True
+        return any(isValid(surface) and surface.isVisible() and not surface.isMinimized()
+                   for surface in tuple(self._controlled_surfaces))
+
+    def _motion_allowed(self):
+        return (not self.controller.system_activity.paused and self.controller.ui_settings.animations
+                and QApplication.instance().property("system_animations") is not False
+                and self._surfaces_visible())
 
     def add(self, view):
         self._views.add(view)
@@ -108,7 +123,12 @@ class MotionDriver(QObject):
 
     def visibility_changed(self):
         self._visibility_pending = False
-        self.schedule()
+        if self._stopped:
+            return
+        if self._motion_allowed() != self.enabled:
+            self.refresh()
+        else:
+            self.schedule()
 
     def stop(self):
         self._timer.stop()
@@ -116,6 +136,7 @@ class MotionDriver(QObject):
         self.enabled = False
         QApplication.instance().removeEventFilter(self)
         self._views.clear()
+        self._controlled_surfaces = None
 
 
 def motion_driver(controller, parent=None):
