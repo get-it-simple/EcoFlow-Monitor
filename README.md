@@ -100,7 +100,9 @@ If Python 3.11 is not installed, choose a newer installed version explicitly.
   limit while charging (based on input minus output power).
 - Optional CLI integrations with their own profiles, activation/deactivation
   actions, ordered rules, global hotkeys, and Monitor readings as command arguments.
-- Optional [local telemetry export and Prometheus adapter](scripts/prometheus_bridge.md).
+- Optional [local telemetry export and Prometheus adapter](scripts/prometheus_bridge.md),
+  with a ready-to-display RTSS block or individual Windows performance counters
+  for custom overlays.
 - Automatic profile selection using running applications, input power, and
   battery charge, with independent Auto controls for each integration.
 - Independent interface and widget scale, adaptive metric visibility, and widget background opacity.
@@ -302,6 +304,7 @@ change is needed. Submit the JSON file to this project on GitHub.
 | Package | Purpose |
 | --- | --- |
 | PySide6 | Desktop interface |
+| atomicshm | RTSS OSD synchronization on Windows; [MIT license](https://pypi.org/project/atomicshm/0.1.0/) |
 | Inter | Bundled interface font; [SIL Open Font License](ecoflow_monitor/ui/assets/fonts/OFL.txt) |
 | httpx | Official EcoFlow HTTPS requests |
 | paho-mqtt | EcoFlow MQTT telemetry over TLS |

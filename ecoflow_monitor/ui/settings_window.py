@@ -294,6 +294,22 @@ class SettingsWindow(QDialog):
 
     def _export_section(self):
         section = CollapsibleSection(t("export_title"), self)
+        self.rtss_mode = QComboBox()
+        self.rtss_mode.setAccessibleName(t("export_rtss_mode"))
+        for mode in ("off", "rtss", "external"):
+            self.rtss_mode.addItem(t(f"export_rtss_mode_{mode}"), mode)
+        section.content.addWidget(SettingRow(t("export_rtss_mode"), self.rtss_mode))
+        self.rtss_status = hint("")
+        section.content.addWidget(self.rtss_status)
+        self.external_hint = hint(t("export_external_hint"))
+        section.content.addWidget(self.external_hint)
+        self.register_sensors = action(t("export_external_register"), self.controller.register_external_sensors)
+        self.register_sensors.enable_wrapping()
+        section.content.addWidget(self.register_sensors, 0, Qt.AlignmentFlag.AlignLeft)
+        self.external_setup_status = hint("")
+        section.content.addWidget(self.external_setup_status)
+        self.rtss_mode.currentIndexChanged.connect(self._refresh_rtss_status)
+        self.controller.changed.connect(self._refresh_rtss_status)
         self.export_enabled = Switch()
         self.export_enabled.setAccessibleName(t("export_enabled"))
         section.content.addWidget(SettingRow(t("export_enabled"), self.export_enabled))
@@ -329,6 +345,28 @@ class SettingsWindow(QDialog):
         self.export_mode.currentIndexChanged.connect(lambda: self.export_interval.setEnabled(self.export_mode.currentData() == "interval"))
         return section
 
+    def _refresh_rtss_status(self):
+        mode = self.rtss_mode.currentData()
+        external = mode == "external"
+        if mode != self.controller.settings.telemetry_export.rtss_mode:
+            key = "export_rtss_pending"
+        else:
+            status = self.controller.rtss_status
+            if external and status in {"waiting", "unavailable", "registration_required"}:
+                key = f"export_external_status_{status}"
+            elif status in {"off", "waiting", "waiting_data", "publishing", "unavailable"}:
+                key = f"export_rtss_status_{status}"
+            else:
+                key = "export_external_status_unavailable" if external else "export_rtss_status_unavailable"
+        self.rtss_status.setText(t(key))
+        setup = self.controller.external_registration_status
+        setup_feedback = setup in {"registering", "registration_cancelled", "registration_failed", "setup_missing", "registered"}
+        self.external_hint.setVisible(external)
+        self.register_sensors.setVisible(external)
+        self.register_sensors.setEnabled(setup not in {"registering", "registered"})
+        self.external_setup_status.setVisible(external and setup_feedback)
+        self.external_setup_status.setText(t(f"export_external_status_{setup}") if setup_feedback else "")
+
     def _refresh_export_status(self):
         service = self.controller.telemetry_export
         preferences = self.controller.settings.telemetry_export
@@ -341,6 +379,7 @@ class SettingsWindow(QDialog):
         self.export_status.setText(status)
 
     def _load_export_draft(self, settings):
+        self.rtss_mode.setCurrentIndex(self.rtss_mode.findData(settings.rtss_mode))
         self.export_enabled.setChecked(settings.enabled)
         self.export_mode.setCurrentIndex(self.export_mode.findData(settings.mode))
         self.export_controls.setEnabled(settings.enabled)
@@ -350,11 +389,13 @@ class SettingsWindow(QDialog):
         for name, control in self.export_switches.items():
             control.setChecked(getattr(settings, name))
         self._refresh_export_status()
+        self._refresh_rtss_status()
 
     def _export_preferences(self):
         return ExportPreferences(
             enabled=self.export_enabled.isChecked(), mode=self.export_mode.currentData(),
             port=int(self.export_port.value()), interval_seconds=int(self.export_interval.value()),
+            rtss_mode=self.rtss_mode.currentData(),
             **{name: control.isChecked() for name, control in self.export_switches.items()},
         )
 

@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import importlib.metadata
 from pathlib import Path
 import os
@@ -9,6 +10,7 @@ import sys
 from packaging.requirements import Requirement
 
 from ecoflow_monitor import __version__
+from scripts.build_performance_counter_setup import bundle_setup
 
 
 ROOT = Path(__file__).resolve().parent
@@ -50,6 +52,17 @@ def version_resource() -> Path:
     return target
 
 
+def verify_bundled_counter_setup(executable: Path, helper: Path) -> None:
+    from PyInstaller.archive.readers import CArchiveReader
+
+    archive = CArchiveReader(str(executable))
+    helper_entry = str(Path("performance-counters") / helper.name)
+    bundled_digest = hashlib.sha256(archive.extract(helper_entry)).hexdigest()
+    expected_digest = helper.with_suffix(".sha256").read_text(encoding="ascii").strip()
+    if bundled_digest != expected_digest:
+        raise RuntimeError("The portable executable contains a modified counter setup helper")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Build the portable Windows application")
     parser.add_argument("--install-missing", action="store_true")
@@ -66,6 +79,10 @@ def main() -> None:
         subprocess.run([sys.executable, "-m", "pip", "install", "--no-cache-dir", *missing], check=True)
     environment = dict(os.environ)
     environment["PYINSTALLER_CONFIG_DIR"] = str(ROOT / "build" / "pyinstaller-cache")
+    try:
+        counter_setup, counter_setup_hook = bundle_setup()
+    except (KeyError, OSError, RuntimeError, subprocess.CalledProcessError) as exc:
+        parser.error(f"Counter setup build failed: {exc}")
     command = [
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--onefile", "--windowed",
         "--name", "EcoFlowMonitor", "--paths", str(ROOT),
@@ -74,11 +91,16 @@ def main() -> None:
         "--icon", str(ROOT / "ecoflow_monitor" / "ui" / "assets" / "app.ico"),
         "--collect-data", "ecoflow_monitor.i18n", "--collect-data", "ecoflow_monitor.ui",
         "--collect-data", "ecoflow_monitor.profile_data",
+        "--copy-metadata", "atomicshm",
+        "--add-data", f"{counter_setup}:performance-counters",
+        "--runtime-hook", str(counter_setup_hook),
+        "--upx-exclude", counter_setup.name,
         str(ROOT / "ecoflow_monitor" / "__main__.py"),
     ]
     subprocess.run(command, cwd=ROOT, env=environment, check=True)
     from scripts.release import package_portable
     executable = args.dist_dir.resolve() / "EcoFlowMonitor.exe"
+    verify_bundled_counter_setup(executable, counter_setup)
     package_portable(executable, args.dist_dir.resolve() / f"EcoFlowMonitor-{__version__}-portable.zip")
     print(f"Built and verified {executable}")
 

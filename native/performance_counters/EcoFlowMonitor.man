@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<instrumentationManifest xmlns="http://schemas.microsoft.com/win/2004/08/events">
+  <instrumentation>
+    <counters xmlns="http://schemas.microsoft.com/win/2005/12/counters" schemaVersion="2.0">
+      <provider applicationIdentity="EcoFlowMonitorCounters.dll"
+                providerGuid="{332c2f71-b46a-4d6d-9e0f-e7db50cb3b8e}"
+                providerType="userMode" symbol="EcoFlowMonitorProvider">
+        <counterSet guid="{6be3e328-d724-48d6-afc1-dc9ffc35703b}"
+                    uri="EcoFlowMonitor.Telemetry" symbol="EcoFlowMonitorTelemetry"
+                    name="EcoFlow Monitor" nameID="100" description="Local EcoFlow station telemetry."
+                    descriptionID="102"
+                    instances="single">
+          <counter id="1" uri="EcoFlowMonitor.Telemetry.BatteryPercent" symbol="EcoFlowBatteryPercent"
+                   type="perf_counter_large_rawcount" name="Battery percent" nameID="104"
+                   description="Current battery charge in percent."
+                   descriptionID="106" detailLevel="standard" defaultScale="0">
+            <counterAttributes><counterAttribute name="reference" /></counterAttributes>
+          </counter>
+          <counter id="2" uri="EcoFlowMonitor.Telemetry.InputWatts" symbol="EcoFlowInputWatts"
+                   type="perf_counter_large_rawcount" name="Input watts" nameID="108"
+                   description="Current station input power in watts."
+                   descriptionID="110" detailLevel="standard" defaultScale="0">
+            <counterAttributes><counterAttribute name="reference" /></counterAttributes>
+          </counter>
+          <counter id="3" uri="EcoFlowMonitor.Telemetry.OutputWatts" symbol="EcoFlowOutputWatts"
+                   type="perf_counter_large_rawcount" name="Output watts" nameID="112"
+                   description="Current station output power in watts."
+                   descriptionID="114" detailLevel="standard" defaultScale="0">
+            <counterAttributes><counterAttribute name="reference" /></counterAttributes>
+          </counter>
+          <counter id="4" uri="EcoFlowMonitor.Telemetry.RemainingSeconds" symbol="EcoFlowRemainingSeconds"
+                   type="perf_counter_large_rawcount" name="Remaining seconds" nameID="116"
+                   description="Estimated remaining station runtime in seconds."
+                   descriptionID="118" detailLevel="standard" defaultScale="0">
+            <counterAttributes><counterAttribute name="reference" /></counterAttributes>
+          </counter>
+        </counterSet>
+      </provider>
+    </counters>
+  </instrumentation>
+</instrumentationManifest>
