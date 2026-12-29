@@ -39,6 +39,7 @@ enum class SetupResult {
     registration_failed = 15,
     unlodctr_failed = 16,
     recovery_failed = 17,
+    unregistered = 0,
 };
 
 struct CloseHandleOnExit {
@@ -270,6 +271,25 @@ bool remove_counters(const ProviderRegistration& provider, const std::wstring& l
     return registration(provider, library) == Registration::absent;
 }
 
+enum class DirectoryLockResult { locked, absent, directory_failed, lock_failed };
+
+DirectoryLockResult lock_setup_directory(const std::wstring& directory, bool create,
+                                         Handle& setup_directory, Handle& setup_lock) {
+    if (!create && GetFileAttributesW(directory.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        DWORD error = GetLastError();
+        if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND) {
+            return DirectoryLockResult::absent;
+        }
+        return DirectoryLockResult::directory_failed;
+    }
+    setup_directory = open_setup_directory(directory, create);
+    if (!setup_directory) {
+        return DirectoryLockResult::directory_failed;
+    }
+    setup_lock = acquire_setup_lock(directory);
+    return setup_lock ? DirectoryLockResult::locked : DirectoryLockResult::lock_failed;
+}
+
 SetupResult setup() {
     PWSTR path = nullptr;
     if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, KF_FLAG_DEFAULT_PATH, nullptr, &path))) {
@@ -301,20 +321,13 @@ SetupResult setup() {
     const std::wstring legacy_manifest = legacy_directory + L"\\" + manifest_name;
     Handle prior_directory;
     Handle prior_lock;
-    if (GetFileAttributesW(legacy_directory.c_str()) != INVALID_FILE_ATTRIBUTES) {
-        prior_directory = open_setup_directory(legacy_directory, false);
-        if (!prior_directory) {
-            return SetupResult::directory_failed;
-        }
-        prior_lock = acquire_setup_lock(legacy_directory);
-        if (!prior_lock) {
-            return SetupResult::lock_failed;
-        }
-    } else {
-        DWORD error = GetLastError();
-        if (error != ERROR_FILE_NOT_FOUND && error != ERROR_PATH_NOT_FOUND) {
-            return SetupResult::directory_failed;
-        }
+    DirectoryLockResult prior_result = lock_setup_directory(
+        legacy_directory, false, prior_directory, prior_lock);
+    if (prior_result == DirectoryLockResult::directory_failed) {
+        return SetupResult::directory_failed;
+    }
+    if (prior_result == DirectoryLockResult::lock_failed) {
+        return SetupResult::lock_failed;
     }
 
     Registration current = registration(current_provider, library);
@@ -361,11 +374,81 @@ SetupResult setup() {
     }
     return installed ? SetupResult::registration_failed : SetupResult::lodctr_failed;
 }
+
+SetupResult unregister_counters() {
+    PWSTR path = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_ProgramFilesX64, KF_FLAG_DEFAULT_PATH, nullptr, &path))) {
+        return SetupResult::directory_failed;
+    }
+    std::unique_ptr<wchar_t, TaskFreeOnExit> program_files_path(path);
+    Handle program_files = open_directory(program_files_path.get());
+    if (!program_files) {
+        return SetupResult::directory_failed;
+    }
+    const std::wstring parent(program_files_path.get());
+    const std::wstring directory = parent + L"\\" + directory_name;
+    const std::wstring legacy_directory = parent + L"\\" + legacy_directory_name;
+    const std::wstring library = directory + L"\\" + library_name;
+    const std::wstring legacy_library = legacy_directory + L"\\" + library_name;
+
+    Registration current = registration(current_provider, library);
+    Registration legacy = registration(legacy_provider, legacy_library);
+    if (current == Registration::unknown || legacy == Registration::unknown) {
+        return SetupResult::registration_failed;
+    }
+    if (current == Registration::absent && legacy == Registration::absent) {
+        return SetupResult::unregistered;
+    }
+
+    Handle current_directory = open_setup_directory(directory, true);
+    if (!current_directory) {
+        return SetupResult::directory_failed;
+    }
+    Handle current_lock = acquire_setup_lock(directory);
+    if (!current_lock) {
+        return SetupResult::lock_failed;
+    }
+    Handle prior_directory;
+    Handle prior_lock;
+    DirectoryLockResult prior_result = lock_setup_directory(
+        legacy_directory, legacy != Registration::absent, prior_directory, prior_lock);
+    if (prior_result == DirectoryLockResult::directory_failed) {
+        return SetupResult::directory_failed;
+    }
+    if (prior_result == DirectoryLockResult::lock_failed) {
+        return SetupResult::lock_failed;
+    }
+
+    current = registration(current_provider, library);
+    legacy = registration(legacy_provider, legacy_library);
+    if (current == Registration::unknown || legacy == Registration::unknown) {
+        return SetupResult::registration_failed;
+    }
+    if (legacy != Registration::absent && !prior_lock) {
+        return SetupResult::directory_failed;
+    }
+    if (current != Registration::absent && !remove_counters(current_provider, library, directory)) {
+        return SetupResult::unlodctr_failed;
+    }
+    if (legacy != Registration::absent && !remove_counters(legacy_provider, legacy_library, legacy_directory)) {
+        return SetupResult::unlodctr_failed;
+    }
+    return registration(current_provider, library) == Registration::absent &&
+                   registration(legacy_provider, legacy_library) == Registration::absent
+               ? SetupResult::unregistered
+               : SetupResult::unlodctr_failed;
+}
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR arguments, int) {
-    if (*arguments != L'\0' || !SetDllDirectoryW(L"") || !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
+    if (!SetDllDirectoryW(L"") || !SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)) {
         return static_cast<int>(SetupResult::invalid_invocation);
     }
-    return static_cast<int>(setup());
+    if (*arguments == L'\0') {
+        return static_cast<int>(setup());
+    }
+    if (wcscmp(arguments, L"--unregister") == 0) {
+        return static_cast<int>(unregister_counters());
+    }
+    return static_cast<int>(SetupResult::invalid_invocation);
 }

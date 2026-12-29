@@ -19,7 +19,8 @@ from ecoflow_monitor.adapters.ecoflow import Credentials, Device, EcoFlowClient,
 from ecoflow_monitor.adapters.ecoflow_mqtt import BrokerAccess, MqttError, stream_telemetry, valid_topic_segment
 from ecoflow_monitor.adapters.onepassword import read_credentials
 from ecoflow_monitor.adapters.hotkeys import validate_bindings
-from ecoflow_monitor.adapters.performance_counter_setup import register_performance_counters
+from ecoflow_monitor.adapters.performance_counter_setup import register_performance_counters, unregister_performance_counters
+from ecoflow_monitor.adapters.performance_counters import ExternalSensorRegistration, external_sensor_registration
 from ecoflow_monitor.adapters.windows import internet_unavailable
 from ecoflow_monitor.credential_cache import SessionCredentialCache
 from ecoflow_monitor.device_metadata import DeviceMetadataStore
@@ -137,7 +138,8 @@ class Controller(QObject):
     mqtt_readings_ready = Signal(object)
     credential_cache_updated = Signal()
     station_preview_ready = Signal(object, object, object)
-    _external_registration_finished = Signal(str)
+    _external_registration_finished = Signal(str, str, object)
+    _external_registration_detected = Signal(int, str)
 
     def __init__(self, store: SettingsStore, credential_store=None, integration_adapter=None, client_factory=None, clock=time.monotonic, credential_cache=None, diagnostics: DiagnosticLog | None = None, *, mqtt_stream=stream_telemetry, native_process_events=False, utc=time.time, rtss_adapter=None, counter_adapter=None) -> None:
         super().__init__()
@@ -180,6 +182,9 @@ class Controller(QObject):
         self.telemetry_export = TelemetryExport(replace(self.settings.telemetry_export, rtss_mode="off"), clock)
         self.rtss_export = RtssPublisher(self, clock, rtss_adapter, counter_adapter)
         self.external_registration_status = ""
+        self.external_registration_availability: ExternalSensorRegistration | None = None
+        self._external_registration_revision = 0
+        self._external_registration_probe_pending = False
         self._export_deadline = math.inf
         self._last_export = None
         self.profile_catalog = None if self.settings.custom_device_profiles else builtin_catalog()
@@ -244,6 +249,7 @@ class Controller(QObject):
         self.changed.connect(self._update_export)
         self.rtss_export.status_changed.connect(self._rtss_status_changed)
         self._external_registration_finished.connect(self._finish_external_registration, Qt.ConnectionType.QueuedConnection)
+        self._external_registration_detected.connect(self._apply_external_sensor_registration, Qt.ConnectionType.QueuedConnection)
 
     def set_system_activity(self, activity: SystemActivity) -> None:
         self._reported_activity = activity
@@ -527,46 +533,123 @@ class Controller(QObject):
         mode = self.settings.telemetry_export.rtss_mode
         if mode == "off" or self._stopped:
             return "off"
+        setup = self.external_registration_status
+        if mode == "external" and setup == "unregistering":
+            return "waiting"
         if self.system_activity.paused:
-            if mode == "external" and self.external_registration_status == "registration_required":
+            if mode == "external" and (setup == "registration_required" or (
+                setup.startswith("unregistr") and self.external_registration_availability in {"absent", "legacy"}
+            )):
                 return "registration_required"
             return "waiting_data"
         return self.rtss_export.status
 
     def _rtss_status_changed(self) -> None:
-        if self.settings.telemetry_export.rtss_mode == "external" and self.external_registration_status != "registering":
+        setup = self.external_registration_status
+        if self.settings.telemetry_export.rtss_mode == "external" and setup != "registering" and not setup.startswith("unregistr"):
             if self.rtss_export.status in {"publishing", "waiting_data"}:
                 self.external_registration_status = "registered"
             elif self.rtss_export.status == "registration_required" and self.external_registration_status in {"", "registered"}:
                 self.external_registration_status = "registration_required"
         self.changed.emit()
 
-    def register_external_sensors(self) -> None:
-        if self._stopped or self.external_registration_status == "registering":
-            return
-        self.external_registration_status = "registering"
-        threading.Thread(target=self._register_external_sensors, name="ecoflow-counter-setup", daemon=True).start()
-        self.changed.emit()
+    @property
+    def _external_setup_busy(self) -> bool:
+        return self.external_registration_status in {"registering", "unregistering"}
 
-    def _register_external_sensors(self) -> None:
+    @staticmethod
+    def _read_external_sensor_registration() -> ExternalSensorRegistration:
         try:
-            result = register_performance_counters()
+            return external_sensor_registration()
         except Exception:
-            logger.warning("External sensor registration failed")
-            result = "unavailable"
+            logger.exception("External sensor registration could not be checked")
+            return "unknown"
+
+    def refresh_external_sensor_registration(self) -> None:
+        if self._stopped or self._external_setup_busy or self._external_registration_probe_pending:
+            return
+        self._external_registration_probe_pending = True
+        threading.Thread(
+            target=self._detect_external_sensor_registration, args=(self._external_registration_revision,),
+            name="ecoflow-counter-detection", daemon=True,
+        ).start()
+
+    def _detect_external_sensor_registration(self, revision: int) -> None:
+        availability = self._read_external_sensor_registration()
         try:
-            self._external_registration_finished.emit(result)
+            self._external_registration_detected.emit(revision, availability)
         except RuntimeError:
             pass
 
-    def _finish_external_registration(self, result: str) -> None:
+    def _apply_external_sensor_registration(self, revision: int, availability: ExternalSensorRegistration) -> None:
+        self._external_registration_probe_pending = False
+        if self._stopped or self._external_setup_busy:
+            return
+        if revision != self._external_registration_revision:
+            self.refresh_external_sensor_registration()
+            return
+        self.external_registration_availability = availability
+        self.changed.emit()
+
+    def register_external_sensors(self) -> None:
+        self._start_external_setup("registering")
+
+    def unregister_external_sensors(self) -> None:
+        self._start_external_setup("unregistering")
+
+    def _start_external_setup(self, operation: str) -> None:
+        if self._stopped or self._external_setup_busy:
+            return
+        self._external_registration_revision += 1
+        self.external_registration_status = operation
+        threading.Thread(target=self._run_external_setup, args=(operation,), name="ecoflow-counter-setup", daemon=True).start()
+        self.changed.emit()
+
+    def _run_external_setup(self, operation: str) -> None:
+        result = "unavailable"
+        availability = None
+        if operation == "unregistering":
+            if self.rtss_export.suspend_external() and not self._stopped:
+                try:
+                    result = unregister_performance_counters()
+                except Exception:
+                    logger.exception("External sensor removal failed")
+            elif not self._stopped:
+                logger.warning("External sensor publisher did not release its provider for removal")
+            availability = self._read_external_sensor_registration()
+        else:
+            try:
+                result = register_performance_counters()
+            except Exception:
+                logger.exception("External sensor registration failed")
+        try:
+            self._external_registration_finished.emit(operation, result, availability)
+        except RuntimeError:
+            pass
+
+    def _finish_external_registration(self, operation: str, result: str, availability: ExternalSensorRegistration | None) -> None:
         if self._stopped:
             return
-        self.external_registration_status = {
-            "registered": "registered", "cancelled": "registration_cancelled", "setup_missing": "setup_missing",
-        }.get(result, "registration_failed")
-        if result == "registered":
-            self.rtss_export.refresh_external()
+        if operation == "unregistering":
+            availability = availability or "unknown"
+            self.external_registration_availability = availability
+            if result == "unregistered" and availability != "absent":
+                result = "unavailable"
+            self.external_registration_status = {
+                "unregistered": "unregistered", "cancelled": "unregistration_cancelled",
+                "setup_missing": "unregistration_setup_missing",
+            }.get(result, "unregistration_failed")
+            self.rtss_export.refresh_external({
+                "absent": "registration_required", "legacy": "registration_required", "unknown": "unavailable",
+            }.get(availability, "waiting"))
+        else:
+            self.external_registration_status = {
+                "registered": "registered", "cancelled": "registration_cancelled", "setup_missing": "setup_missing",
+            }.get(result, "registration_failed")
+            if result == "registered":
+                self.rtss_export.refresh_external()
+            self.external_registration_availability = None
+            self.refresh_external_sensor_registration()
         self.changed.emit()
 
     def _update_export(self):

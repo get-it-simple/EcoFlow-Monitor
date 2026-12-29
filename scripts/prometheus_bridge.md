@@ -2,9 +2,9 @@
 
 ## Sensor output
 
-In **Settings → Connection → Service → Local telemetry export**, choose a
+In **Settings → Connection → Service → RTSS and Windows counters**, choose a
 **Sensor output** mode and click **Save**. **Off** is the default for new
-settings. The HTTP service below has its own switch.
+settings. The independent **Local HTTP service** section has its own switch.
 
 - **RTSS** sends a ready-made block to RivaTuner Statistics Server. Enable its
   on-screen display as usual. Monitor connects when RTSS is available.
@@ -16,6 +16,16 @@ settings. The HTTP service below has its own switch.
   For a source checkout, prepare the registration tool with
   `python -m scripts.build_performance_counter_setup` using the MSVC x64 build
   tools and Windows SDK. The portable build prepares and bundles it automatically.
+
+### Remove the counters from Windows
+
+Click **Remove sensors** in **RTSS and Windows counters**, confirm removal, and
+approve the Windows administrator prompt. This removes the entire EcoFlow
+Monitor group from the Windows counter catalog, including a registration from
+an older release, and preserves the selected output mode. The action is available while
+sensor output is Off or set to RTSS. To resume external output, click
+**Register sensors** again. If the old counters still appear in an overlay
+picker, reopen the picker or restart the overlay program.
 
 ### Add the counters to an overlay
 
@@ -46,8 +56,8 @@ refreshes or reacts to the missing reading.
 
 ## Local HTTP service
 
-Enable the HTTP service in the same settings section and save. The default
-address is `http://127.0.0.1:9469`. Monitor keeps requesting supported readings
+Enable the HTTP service in **Settings → Connection → Service → Local HTTP service**
+and save. The default address is `http://127.0.0.1:9469`. Monitor keeps requesting supported readings
 even while its windows are closed. The sensor settings still control EcoFlow
 polling. Choose publication after Monitor updates or at a fixed interval.
 The standalone Prometheus bridge can expose those snapshots as Prometheus metrics.

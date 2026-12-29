@@ -9,12 +9,16 @@ from uuid import UUID
 
 
 PerformanceCounterStatus = Literal["published", "waiting_data", "registration_required", "unavailable"]
+ExternalSensorRegistration = Literal["current", "legacy", "absent", "unknown"]
 
 _PROVIDER_ID = UUID("332c2f71-b46a-4d6d-9e0f-e7db50cb3b8e")
 _COUNTERSET_ID = UUID("6be3e328-d724-48d6-afc1-dc9ffc35703b")
-_PROVIDER_KEY = rf"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\_V2Providers\{{{_PROVIDER_ID}}}"
+_PROVIDERS_KEY = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\_V2Providers"
+_PROVIDER_KEY = rf"{_PROVIDERS_KEY}\{{{_PROVIDER_ID}}}"
+_LEGACY_PROVIDER_KEY = rf"{_PROVIDERS_KEY}\{{6cbcf307-edef-41aa-9bbb-dfc2cb84ec63}}"
 _PROGRAM_FILES_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
-_COUNTER_RESOURCE_PATH = Path("EcoFlowMonitor-PerfLib-v2") / "EcoFlowMonitorCounters.dll"
+_RESOURCE_DIRECTORY = "EcoFlowMonitor-PerfLib-v2"
+_LEGACY_RESOURCE_DIRECTORY = "EcoFlowMonitor-PerfLib-v1"
 _COUNTER_IDS = {
     "battery_level": 1,
     "input_power": 2,
@@ -112,6 +116,47 @@ def _check_status(status: int, operation: str) -> None:
         raise OSError(status, operation)
 
 
+def _owned_counter_library(provider, directory: str, access: int) -> Path:
+    import winreg
+
+    identity, identity_type = winreg.QueryValueEx(provider, "ApplicationIdentity")
+    with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _PROGRAM_FILES_KEY, access=access) as machine:
+        program_files, path_type = winreg.QueryValueEx(machine, "ProgramFilesDir")
+    if identity_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or path_type != winreg.REG_SZ:
+        raise ValueError("Unexpected performance counter registration value type")
+    resource = Path(program_files) / directory / "EcoFlowMonitorCounters.dll"
+    if not resource.is_absolute() or Path(identity) != resource:
+        raise ValueError("Unexpected performance counter library location")
+    return resource
+
+
+def _provider_present(provider_key: str, directory: str) -> bool:
+    import winreg
+
+    access = winreg.KEY_READ | winreg.KEY_WOW64_64KEY
+    try:
+        provider = winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, provider_key, access=access)
+    except FileNotFoundError:
+        return False
+    with provider as key:
+        _owned_counter_library(key, directory, access)
+    return True
+
+
+def external_sensor_registration() -> ExternalSensorRegistration:
+    if sys.platform != "win32":
+        return "absent"
+    try:
+        current = _provider_present(_PROVIDER_KEY, _RESOURCE_DIRECTORY)
+        legacy = _provider_present(_LEGACY_PROVIDER_KEY, _LEGACY_RESOURCE_DIRECTORY)
+    except (OSError, ValueError) as error:
+        logger.debug("Windows performance counter registration check failed (%s)", error)
+        return "unknown"
+    if current:
+        return "current"
+    return "legacy" if legacy else "absent"
+
+
 def _has_installed_counterset() -> bool:
     import winreg
 
@@ -119,15 +164,9 @@ def _has_installed_counterset() -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _PROVIDER_KEY, access=access) as provider:
             with winreg.OpenKey(provider, f"{{{_COUNTERSET_ID}}}", access=access):
-                identity, identity_type = winreg.QueryValueEx(provider, "ApplicationIdentity")
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, _PROGRAM_FILES_KEY, access=access) as machine:
-            program_files, path_type = winreg.QueryValueEx(machine, "ProgramFilesDir")
-    except FileNotFoundError:
+                return _owned_counter_library(provider, _RESOURCE_DIRECTORY, access).is_file()
+    except (FileNotFoundError, ValueError):
         return False
-    if identity_type not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ) or path_type != winreg.REG_SZ:
-        return False
-    resource = Path(program_files) / _COUNTER_RESOURCE_PATH
-    return resource.is_absolute() and Path(identity) == resource and resource.is_file()
 
 
 class _WindowsCounters:
@@ -142,7 +181,8 @@ class _WindowsCounters:
         if status == _ERROR_WMI_GUID_NOT_FOUND:
             return _has_installed_counterset()
         _check_status(status, "PerfQueryCounterSetRegistrationInfo")
-        return size.value == ctypes.sizeof(provider) and bytes(provider) == _PROVIDER_ID.bytes_le
+        return (size.value == ctypes.sizeof(provider) and bytes(provider) == _PROVIDER_ID.bytes_le
+                and _has_installed_counterset())
 
     def start(self) -> int:
         provider = wintypes.HANDLE()

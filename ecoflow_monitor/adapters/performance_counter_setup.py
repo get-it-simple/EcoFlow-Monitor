@@ -9,7 +9,7 @@ from typing import Literal
 from ecoflow_monitor.adapters.elevation_windows import ShellExecuteInfo, close_handle, kernel32
 
 
-PerformanceCounterSetupStatus = Literal["registered", "cancelled", "unavailable", "setup_missing"]
+PerformanceCounterSetupStatus = Literal["registered", "unregistered", "cancelled", "unavailable", "setup_missing"]
 
 _HELPER = "EcoFlowMonitorCounterSetup.exe"
 _BUNDLE_DIRECTORY = "performance-counters"
@@ -42,7 +42,7 @@ def _open_readonly(path: Path):
     return handle
 
 
-def _run_setup(executable: Path) -> int:
+def _run_setup(executable: Path, unregister: bool = False) -> int:
     ole = ctypes.WinDLL("ole32")
     ole.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
     ole.CoInitializeEx.restype = ctypes.c_long
@@ -50,12 +50,12 @@ def _run_setup(executable: Path) -> int:
     if result < 0:
         raise OSError(result, "Initialize counter setup COM apartment")
     try:
-        return _launch_setup(executable)
+        return _launch_setup(executable, "--unregister" if unregister else None)
     finally:
         ole.CoUninitialize()
 
 
-def _launch_setup(executable: Path) -> int:
+def _launch_setup(executable: Path, parameters: str | None = None) -> int:
     api = kernel32()
     api.GetSystemDirectoryW.argtypes = [wintypes.LPWSTR, wintypes.UINT]
     api.GetSystemDirectoryW.restype = wintypes.UINT
@@ -67,6 +67,7 @@ def _launch_setup(executable: Path) -> int:
     info.fMask = 0x40 | 0x100 | 0x400
     info.lpVerb = "runas"
     info.lpFile = str(executable)
+    info.lpParameters = parameters
     info.lpDirectory = system_directory.value
     info.nShow = 0
     shell = ctypes.WinDLL("shell32", use_last_error=True)
@@ -91,7 +92,7 @@ def _launch_setup(executable: Path) -> int:
         close_handle(info.hProcess)
 
 
-def register_performance_counters() -> PerformanceCounterSetupStatus:
+def _run_counter_setup(unregister: bool) -> PerformanceCounterSetupStatus:
     if sys.platform != "win32":
         return "unavailable"
     try:
@@ -102,7 +103,7 @@ def register_performance_counters() -> PerformanceCounterSetupStatus:
                 if hashlib.file_digest(binary, "sha256").hexdigest() != digest:
                     logger.warning("Performance counter setup binary failed integrity validation")
                     return "unavailable"
-            result = _run_setup(helper)
+            result = _run_setup(helper, unregister=True) if unregister else _run_setup(helper)
         finally:
             close_handle(handle)
     except FileNotFoundError:
@@ -113,6 +114,14 @@ def register_performance_counters() -> PerformanceCounterSetupStatus:
         logger.warning("Performance counter setup failed (%s)", getattr(exc, "winerror", None))
         return "unavailable"
     if result == 0:
-        return "registered"
+        return "unregistered" if unregister else "registered"
     logger.warning("Performance counter setup exited with code %d", result)
     return "unavailable"
+
+
+def register_performance_counters() -> PerformanceCounterSetupStatus:
+    return _run_counter_setup(unregister=False)
+
+
+def unregister_performance_counters() -> PerformanceCounterSetupStatus:
+    return _run_counter_setup(unregister=True)

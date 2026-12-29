@@ -32,7 +32,7 @@ from ecoflow_monitor.ui.onepassword import OnePasswordPanel
 from ecoflow_monitor.ui.credential_renewal import CredentialRenewalBanner
 from ecoflow_monitor.ui.focus import FocusBinding
 from ecoflow_monitor.ui.localization import TranslationBinding
-from ecoflow_monitor.ui.dialogs import LanguageGuideDialog
+from ecoflow_monitor.ui.dialogs import LanguageGuideDialog, confirm
 from ecoflow_monitor.ui.device_profiles import DeviceProfilesPanel
 from ecoflow_monitor.ui.appearance_examples import AppearanceExample, HoverExamples, SummaryOrderEditor, sample_reading
 from ecoflow_monitor.ui.tokens import SPACE
@@ -111,6 +111,7 @@ class SettingsWindow(QDialog):
         self._log_reveal_failed = False
         self.tabs.currentChanged.connect(self.refresh_visible_log_status)
         self.connection_tabs.currentChanged.connect(self.refresh_visible_log_status)
+        self.connection_tabs.currentChanged.connect(self._refresh_external_sensor_registration)
         controller.preferences_changed.connect(self.refresh_visible_log_status)
         if controller.diagnostics is not None:
             controller.diagnostics.status.changed.connect(self.refresh_visible_log_status, Qt.ConnectionType.QueuedConnection)
@@ -149,7 +150,9 @@ class SettingsWindow(QDialog):
             content.setSpacing(24)
             content.setAlignment(Qt.AlignmentFlag.AlignTop)
             content.setAlignment(Qt.AlignmentFlag.AlignTop)
-            self.connection_tabs.addTab(body, t(key))
+            tab_index = self.connection_tabs.addTab(body, t(key))
+            if key == "connection_service":
+                self.service_tab_index = tab_index
             bodies[key] = content
         layout.addStretch()
         layout = bodies["connection_service"]
@@ -165,8 +168,10 @@ class SettingsWindow(QDialog):
         self.mqtt_renew_status = hint("")
         layout.addWidget(self.mqtt_renew_status)
         self.controller.changed.connect(self._refresh_telemetry_source)
-        self.export_section = self._export_section()
-        layout.addWidget(self.export_section)
+        self.sensor_output_section = self._build_sensor_output_section()
+        self.http_export_section = self._build_http_export_section()
+        layout.addWidget(self.sensor_output_section)
+        layout.addWidget(self.http_export_section)
         layout.addWidget(hint(t("connection_description")))
         self.credential_renewal = CredentialRenewalBanner(self.controller, self)
         layout.addWidget(self.credential_renewal)
@@ -292,8 +297,9 @@ class SettingsWindow(QDialog):
         layout.addWidget(self.log_status)
         layout.addStretch()
 
-    def _export_section(self):
-        section = CollapsibleSection(t("export_title"), self)
+    def _build_sensor_output_section(self) -> CollapsibleSection:
+        section = CollapsibleSection(t("export_sensor_output_title"), self)
+        section.content.addWidget(hint(t("export_sensor_output_description")))
         self.rtss_mode = QComboBox()
         self.rtss_mode.setAccessibleName(t("export_rtss_mode"))
         for mode in ("off", "rtss", "external"):
@@ -304,12 +310,22 @@ class SettingsWindow(QDialog):
         self.external_hint = hint(t("export_external_hint"))
         section.content.addWidget(self.external_hint)
         self.register_sensors = action(t("export_external_register"), self.controller.register_external_sensors)
+        self.register_sensors.setAccessibleName(t("export_external_register"))
         self.register_sensors.enable_wrapping()
         section.content.addWidget(self.register_sensors, 0, Qt.AlignmentFlag.AlignLeft)
+        self.unregister_sensors = action(t("export_external_unregister"), self._confirm_unregister_external_sensors)
+        self.unregister_sensors.setAccessibleName(t("export_external_unregister"))
+        self.unregister_sensors.enable_wrapping()
+        section.content.addWidget(self.unregister_sensors, 0, Qt.AlignmentFlag.AlignLeft)
         self.external_setup_status = hint("")
         section.content.addWidget(self.external_setup_status)
         self.rtss_mode.currentIndexChanged.connect(self._refresh_rtss_status)
         self.controller.changed.connect(self._refresh_rtss_status)
+        return section
+
+    def _build_http_export_section(self) -> CollapsibleSection:
+        section = CollapsibleSection(t("export_http_title"), self)
+        section.content.addWidget(hint(t("export_http_description")))
         self.export_enabled = Switch()
         self.export_enabled.setAccessibleName(t("export_enabled"))
         section.content.addWidget(SettingRow(t("export_enabled"), self.export_enabled))
@@ -360,12 +376,31 @@ class SettingsWindow(QDialog):
                 key = "export_external_status_unavailable" if external else "export_rtss_status_unavailable"
         self.rtss_status.setText(t(key))
         setup = self.controller.external_registration_status
+        removal_feedback = setup in {
+            "unregistering", "unregistered", "unregistration_cancelled",
+            "unregistration_failed", "unregistration_setup_missing",
+        }
         setup_feedback = setup in {"registering", "registration_cancelled", "registration_failed", "setup_missing", "registered"}
         self.external_hint.setVisible(external)
         self.register_sensors.setVisible(external)
-        self.register_sensors.setEnabled(setup not in {"registering", "registered"})
-        self.external_setup_status.setVisible(external and setup_feedback)
-        self.external_setup_status.setText(t(f"export_external_status_{setup}") if setup_feedback else "")
+        busy = setup in {"registering", "unregistering"}
+        self.register_sensors.setEnabled(not busy and setup != "registered")
+        availability = self.controller.external_registration_availability
+        self.unregister_sensors.setVisible(availability in {"current", "legacy", "unknown"} or setup == "unregistering")
+        self.unregister_sensors.setEnabled(not busy)
+        self.external_setup_status.setVisible((setup_feedback and external) or removal_feedback)
+        self.external_setup_status.setText(t(f"export_external_status_{setup}") if setup_feedback or removal_feedback else "")
+
+    def _confirm_unregister_external_sensors(self):
+        if confirm(
+            self, t("export_external_unregister_confirmation"),
+            title_key="export_external_unregister_title", action_label_key="export_external_unregister",
+        ):
+            self.controller.unregister_external_sensors()
+
+    def _refresh_external_sensor_registration(self, index=None):
+        if index is None or index == self.service_tab_index:
+            self.controller.refresh_external_sensor_registration()
 
     def _refresh_export_status(self):
         service = self.controller.telemetry_export
@@ -1237,6 +1272,7 @@ class SettingsWindow(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_external_sensor_registration()
         self.refresh_visible_log_status()
         self.integrations_section.set_expanded(True)
         self._fit_content()

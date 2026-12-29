@@ -14,6 +14,7 @@ RTSS_METRICS = ("battery_level", "input_power", "output_power", "remaining_time_
 PROBE_SECONDS = 5
 BUSY_RETRY_SECONDS = 0.05
 CLEAR_TIMEOUT_SECONDS = 0.5
+EXTERNAL_RELEASE_TIMEOUT_SECONDS = 1.0
 RtssReadings = tuple[tuple[str, float, float], ...]
 
 
@@ -60,6 +61,7 @@ class RtssPublisher(QObject):
         self._revision = 0
         self._clear_requested = False
         self._closing = False
+        self._external_suspension: threading.Event | None = None
         self._reported.connect(self._apply_status, Qt.ConnectionType.QueuedConnection)
 
     def update(self, mode: str, readings: RtssReadings = ()) -> None:
@@ -71,15 +73,35 @@ class RtssPublisher(QObject):
                 self._clear_requested |= self._mode != "off"
             self._mode, self._readings = mode, readings
             self._revision += 1
-            if mode != "off" and self._thread is None:
-                self._thread = threading.Thread(target=self._run, name="ecoflow-rtss", daemon=True)
-                self._thread.start()
+            if mode != "off":
+                self._start_worker()
             self._condition.notify()
 
-    def refresh_external(self) -> None:
+    def _start_worker(self) -> None:
+        if self._thread is None:
+            self._thread = threading.Thread(target=self._run, name="ecoflow-rtss", daemon=True)
+            self._thread.start()
+
+    def suspend_external(self) -> bool:
         with self._condition:
-            if self._mode == "external" and not self._closing:
-                self.status = "waiting"
+            if self._closing:
+                return False
+            released = threading.Event()
+            self._external_suspension = released
+            self._revision += 1
+            self._start_worker()
+            self._condition.notify()
+        return released.wait(EXTERNAL_RELEASE_TIMEOUT_SECONDS)
+
+    def refresh_external(self, status: str = "waiting") -> None:
+        with self._condition:
+            if self._closing:
+                return
+            suspended = self._external_suspension is not None
+            self._external_suspension = None
+            if self._mode == "external":
+                self.status = status
+            if suspended or self._mode == "external":
                 self._revision += 1
                 self._condition.notify()
 
@@ -138,6 +160,9 @@ class RtssPublisher(QObject):
                     self._condition.wait(None if math.isinf(delay) else delay)
                 handled_revision = self._revision
                 closing, mode, readings = self._closing, self._mode, self._readings
+                suspension = self._external_suspension
+                if mode == "external" and suspension is not None:
+                    mode = "off"
                 clear = self._clear_requested or closing
                 self._clear_requested = False
             next_update = math.inf
@@ -149,12 +174,16 @@ class RtssPublisher(QObject):
                         break
                     time.sleep(BUSY_RETRY_SECONDS)
                 return
+            if suspension is not None and owner != "external":
+                suspension.set()
             if clear or owner != mode:
                 if self._clear(owner):
+                    if suspension is not None and owner == "external":
+                        suspension.set()
                     owner = "off"
                 else:
                     with self._condition:
-                        self._clear_requested = True
+                        self._clear_requested |= clear
                     self._reported.emit(handled_revision, "unavailable")
                     next_update = time.monotonic() + BUSY_RETRY_SECONDS
                     continue

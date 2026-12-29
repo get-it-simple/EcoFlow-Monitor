@@ -243,8 +243,13 @@ def test_uses_sdk_single_instance_and_reference_pointer_contract(monkeypatch):
     assert ctypes.c_uint64.from_address(addresses[2]).value == (1 << 64) - 1
 
 
-@pytest.mark.parametrize("provider_id", [_PROVIDER_ID, UUID("42fe7f84-c3d7-458d-b278-04d50ccba79a"), None])
-def test_queries_provider_guid_for_registered_counterset(monkeypatch, provider_id):
+@pytest.mark.parametrize(("provider_id", "installed", "expected"), [
+    (_PROVIDER_ID, True, True),
+    (_PROVIDER_ID, False, False),
+    (UUID("42fe7f84-c3d7-458d-b278-04d50ccba79a"), True, False),
+    (None, False, False),
+])
+def test_checks_provider_guid_against_current_registration(monkeypatch, provider_id, installed, expected):
     class NativeLibrary:
         def PerfQueryCounterSetRegistrationInfo(self, machine, counterset, request, language, provider, capacity, size):
             assert machine is None
@@ -257,9 +262,8 @@ def test_queries_provider_guid_for_registered_counterset(monkeypatch, provider_i
             return 0
 
     monkeypatch.setattr(performance_counters, "_advapi32", NativeLibrary)
-    monkeypatch.setattr(performance_counters, "_has_installed_counterset", lambda: False)
-    registered = performance_counters._WindowsCounters().is_registered()
-    assert registered is (provider_id == _PROVIDER_ID)
+    monkeypatch.setattr(performance_counters, "_has_installed_counterset", lambda: installed)
+    assert performance_counters._WindowsCounters().is_registered() is expected
 
 
 def test_stale_native_metadata_can_see_newly_installed_counterset(monkeypatch, tmp_path):
@@ -321,3 +325,47 @@ def test_stale_native_metadata_can_see_newly_installed_counterset(monkeypatch, t
     assert native.is_registered()
     resource.unlink()
     assert not native.is_registered()
+
+
+def test_detects_owned_current_and_legacy_registrations_without_a_publisher(monkeypatch, tmp_path):
+    providers = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Perflib\_V2Providers"
+    current = rf"{providers}\{{{_PROVIDER_ID}}}"
+    legacy = rf"{providers}\{{6cbcf307-edef-41aa-9bbb-dfc2cb84ec63}}"
+    machine = r"SOFTWARE\Microsoft\Windows\CurrentVersion"
+    registrations = {}
+
+    class Registry:
+        HKEY_LOCAL_MACHINE = 0x80000002
+        KEY_READ = 0x20019
+        KEY_WOW64_64KEY = 0x0100
+        REG_SZ = 1
+        REG_EXPAND_SZ = 2
+
+        def OpenKey(self, root, key, *, access):
+            assert root == self.HKEY_LOCAL_MACHINE
+            assert access == self.KEY_READ | self.KEY_WOW64_64KEY
+            if key != machine and key not in registrations:
+                raise FileNotFoundError(key)
+            return nullcontext(key)
+
+        def QueryValueEx(self, key, name):
+            if key == machine:
+                assert name == "ProgramFilesDir"
+                return str(tmp_path), self.REG_SZ
+            assert name == "ApplicationIdentity"
+            return str(registrations[key]), self.REG_SZ
+
+    monkeypatch.setitem(sys.modules, "winreg", Registry())
+    monkeypatch.setattr(sys, "platform", "win32")
+    detect = performance_counters.external_sensor_registration
+
+    assert detect() == "absent"
+    registrations[legacy] = tmp_path / "EcoFlowMonitor-PerfLib-v1" / "EcoFlowMonitorCounters.dll"
+    assert detect() == "legacy"
+    registrations[current] = tmp_path / "EcoFlowMonitor-PerfLib-v2" / "EcoFlowMonitorCounters.dll"
+    assert detect() == "current"
+    registrations[legacy] = tmp_path / "OtherApp" / "OtherCounters.dll"
+    assert detect() == "unknown"
+    del registrations[legacy]
+    del registrations[current]
+    assert detect() == "absent"
