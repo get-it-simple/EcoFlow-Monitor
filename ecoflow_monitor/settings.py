@@ -8,7 +8,7 @@ import sys
 import tempfile
 import uuid
 
-from ecoflow_monitor.integrations import IntegrationDefinition, afterburner_example, hotkey_actions, migrate_afterburner
+from ecoflow_monitor.integrations import IntegrationDefinition, hotkey_actions
 from ecoflow_monitor.credential_refs import normalize_secret_reference
 from ecoflow_monitor.device_profiles import GUIDED, QUOTA_ALL, SENSORS, DeviceProfile, FieldMapping, ProfileCatalog
 from ecoflow_monitor.polling import PollingPreferences
@@ -120,6 +120,7 @@ class ExportPreferences:
     commands: bool = False
     show_serial: bool = False
     show_private: bool = False
+    rtss_mode: str = "off"
 
     def validate(self) -> None:
         switches = (self.enabled, self.raw, self.commands, self.show_serial, self.show_private)
@@ -129,10 +130,12 @@ class ExportPreferences:
             raise ValueError("export_invalid")
         if self.mode not in ("updates", "interval") or type(self.interval_seconds) is not int or not 1 <= self.interval_seconds <= 3600:
             raise ValueError("export_invalid")
+        if self.rtss_mode not in ("off", "rtss", "external"):
+            raise ValueError("export_invalid")
 
     @classmethod
     def from_dict(cls, data):
-        if not isinstance(data, dict) or set(data) - cls.__dataclass_fields__.keys():
+        if not isinstance(data, dict) or set(data) - (cls.__dataclass_fields__.keys() - {"rtss_mode"}):
             raise ValueError("export_invalid")
         settings = cls(**data)
         settings.validate()
@@ -154,7 +157,7 @@ class AppSettings:
     capacity_wh: float = 2048
     manual_min: float | None = None
     manual_max: float | None = None
-    integrations: tuple[IntegrationDefinition, ...] = field(default_factory=lambda: (afterburner_example(),))
+    integrations: tuple[IntegrationDefinition, ...] = ()
     hotkeys: tuple[HotkeyBinding, ...] = field(default_factory=default_hotkeys)
     language: str = "system"
     logging_mode: str = "normal"
@@ -313,6 +316,8 @@ class AppSettings:
 
     def to_dict(self) -> dict:
         self.validate()
+        telemetry_export = asdict(self.telemetry_export)
+        rtss_mode = telemetry_export.pop("rtss_mode")
         return {
             "version": 4,
             "startup": {"enabled": self.start_with_windows},
@@ -332,7 +337,8 @@ class AppSettings:
             "hotkeys": [asdict(binding) for binding in self.hotkeys],
             "language": self.language,
             "logging": {"mode": self.logging_mode},
-            "telemetry_export": asdict(self.telemetry_export),
+            "telemetry_export": telemetry_export,
+            "rtss_export": {"mode": rtss_mode, "enabled": rtss_mode == "rtss"},
             "appearance": {"scale": self.scale, "transparency": self.transparency, "background_opacity": self.background_opacity, "animations": self.animations, "visible": self.monitor_visible, "geometry": list(self.monitor_geometry), "monitor_labels_visible": self.monitor_labels_visible, "monitor_values_on_hover": self.monitor_values_on_hover,
                            "pause_on_display_off": self.pause_on_display_off, "dashboard_opacity": self.dashboard_opacity,
                            "dashboard_summary_order": list(self.dashboard_summary_order)},
@@ -345,17 +351,18 @@ class AppSettings:
             raise ValueError("Unsupported settings schema")
         defaults = cls()
         eco = data.get("ecoflow", {})
-        msi = data.get("afterburner", {})
-        automation = data.get("automation", {})
         appearance = data.get("appearance", {})
         mini = data.get("mini_widget", {})
         workspace = data.get("workspace", {})
         diagnostics = data.get("logging", {})
         startup = data.get("startup", {})
         monitoring = data.get("monitoring", {})
+        rtss_export = data.get("rtss_export", {})
+        if type(rtss_export) is bool:
+            rtss_export = {"enabled": rtss_export}
         if not isinstance(startup, dict) or not isinstance(monitoring, dict):
             raise ValueError("Settings groups must be objects")
-        if any(not isinstance(group, dict) for group in (eco, msi, automation, appearance, mini, workspace, diagnostics)):
+        if any(not isinstance(group, dict) for group in (eco, appearance, mini, workspace, diagnostics, rtss_export)):
             raise ValueError("Settings groups must be objects")
         summary_order = appearance.get("dashboard_summary_order", defaults.dashboard_summary_order)
         if not isinstance(summary_order, (list, tuple)):
@@ -386,20 +393,45 @@ class AppSettings:
             if not isinstance(value, str):
                 raise ValueError("Text setting expected")
             return value
-        modules = tuple(IntegrationDefinition.from_dict(item) for item in data["integrations"]) if data.get("version", 0) >= 2 else (migrate_afterburner(msi, automation),)
+        version = data.get("version", 0)
+        modules = ()
         bindings = data.get("hotkeys", [asdict(binding) for binding in defaults.hotkeys])
-        if data.get("version", 0) < 2:
-            bindings = [dict(binding, action=("auto:afterburner" if binding["action"] == "toggle_auto" else "profile:afterburner:" + binding["action"] if binding["action"].startswith("profile_") else binding["action"])) for binding in bindings]
+        if version < 2:
+            legacy_actions = {"toggle_auto", *(f"profile_{slot}" for slot in range(1, 6))}
+            bindings = [binding for binding in bindings if binding["action"] not in legacy_actions]
+        else:
+            removed_ids = set()
+            retained_modules = []
+            for item in data["integrations"]:
+                if isinstance(item, dict) and item.get("driver") == "afterburner":
+                    if isinstance(item.get("id"), str):
+                        removed_ids.add(item["id"])
+                else:
+                    retained_modules.append(IntegrationDefinition.from_dict(item))
+            modules = tuple(retained_modules)
+            removed_ids.difference_update(module.id for module in modules)
+            removed_auto_actions = {f"auto:{module_id}" for module_id in removed_ids}
+            removed_profile_prefixes = tuple(f"profile:{module_id}:" for module_id in removed_ids)
+            bindings = [binding for binding in bindings if binding["action"] not in removed_auto_actions
+                        and not binding["action"].startswith(removed_profile_prefixes)]
         if data.get("version", 0) < 3:
             existing_actions = {binding["action"] for binding in bindings}
             bindings = [*bindings, *(asdict(binding) for binding in default_hotkeys() if binding.action in {"open_dashboard", "recover_widgets"} and binding.action not in existing_actions)]
+        http_export = data.get("telemetry_export", {})
+        legacy_rtss_enabled = False
+        if isinstance(http_export, dict) and "rtss_enabled" in http_export:
+            legacy_rtss_enabled = boolean(http_export, "rtss_enabled", False)
+            http_export = {key: value for key, value in http_export.items() if key != "rtss_enabled"}
+        telemetry_export = ExportPreferences.from_dict(http_export)
+        rtss_enabled = boolean(rtss_export, "enabled", legacy_rtss_enabled)
+        rtss_mode = string(rtss_export, "mode", "rtss" if rtss_enabled else "off")
         settings = cls(
             start_with_windows=boolean(startup, "enabled", False),
             pause_on_display_off=boolean(appearance, "pause_on_display_off", defaults.pause_on_display_off),
             ac_collapsed=boolean(monitoring, "ac_collapsed", False),
             other_collapsed=boolean(monitoring, "other_collapsed", False),
             polling=PollingPreferences.from_dict(eco.get("polling", {})),
-            telemetry_export=ExportPreferences.from_dict(data.get("telemetry_export", {})),
+            telemetry_export=replace(telemetry_export, rtss_mode=rtss_mode),
             telemetry_transport=string(eco, "telemetry_transport", defaults.telemetry_transport),
             widget=WidgetPreferences.from_dict(data.get("widget", {})),
             serial=string(eco, "serial"), credential_ref=string(eco, "credential_ref", defaults.credential_ref),

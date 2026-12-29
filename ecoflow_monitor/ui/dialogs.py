@@ -29,12 +29,12 @@ class LanguageGuideDialog(DesignDialog):
         layout.addLayout(row)
 
 
-def confirm(parent, message, action_key="remove"):
+def confirm(parent, message, action_key="remove", title_key=None, action_label_key=None):
     prompt = QMessageBox(parent)
-    prompt.setWindowTitle(t("confirm_delete") if action_key == "remove" else t("integration_import"))
+    prompt.setWindowTitle(t(title_key or ("confirm_delete" if action_key == "remove" else "integration_import")))
     prompt.setText(message)
     prompt.setStyleSheet(settings_style())
-    accept = prompt.addButton(t(action_key), QMessageBox.ButtonRole.DestructiveRole if action_key == "remove" else QMessageBox.ButtonRole.AcceptRole)
+    accept = prompt.addButton(t(action_label_key or action_key), QMessageBox.ButtonRole.DestructiveRole if action_key == "remove" else QMessageBox.ButtonRole.AcceptRole)
     cancel = prompt.addButton(t("cancel"), QMessageBox.ButtonRole.RejectRole)
     prompt.setDefaultButton(cancel)
     prompt.exec()

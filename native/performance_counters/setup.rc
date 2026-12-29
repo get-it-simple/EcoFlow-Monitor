@@ -1,0 +1,23 @@
+#include <windows.h>
+
+301 RCDATA "EcoFlowMonitor.man"
+302 RCDATA "EcoFlowMonitorCounters.dll"
+
+1 VERSIONINFO
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "FileDescription", "EcoFlow Monitor performance counter setup"
+            VALUE "OriginalFilename", "EcoFlowMonitorCounterSetup.exe"
+            VALUE "ProductName", "EcoFlow Monitor"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

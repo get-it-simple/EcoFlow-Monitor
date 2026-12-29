@@ -150,6 +150,9 @@ class ConfirmationCoordinator(QObject):
     def raise_active(self, explicit=True):
         if self._closed or self._paused:
             return
+        modal = QApplication.activeModalWidget()
+        if isinstance(modal, QMessageBox) and modal is not self.dialog:
+            return
         if explicit:
             self._quiet = False
         elif self._quiet:

@@ -100,7 +100,9 @@ If Python 3.11 is not installed, choose a newer installed version explicitly.
   limit while charging (based on input minus output power).
 - Optional CLI integrations with their own profiles, activation/deactivation
   actions, ordered rules, global hotkeys, and Monitor readings as command arguments.
-- Optional [local telemetry export and Prometheus adapter](scripts/prometheus_bridge.md).
+- Optional [local telemetry export and Prometheus adapter](scripts/prometheus_bridge.md),
+  with a ready-to-display RTSS block or individual Windows performance counters
+  for custom overlays.
 - Automatic profile selection using running applications, input power, and
   battery charge, with independent Auto controls for each integration.
 - Independent interface and widget scale, adaptive metric visibility, and widget background opacity.
@@ -124,8 +126,10 @@ saved appearance. Drafts remain available when switching dashboard pages.
 Turn off **Animations** in Appearance to stop energy waves, status motion and
 animated value transitions everywhere. Windows animation preferences are also
 respected. Animation timing follows elapsed time; heavy load can reduce the number
-of displayed frames without slowing the cycle. Clear allows a faint decorative
-wave while keeping its base background at 0%.
+of displayed frames without slowing the cycle. Animations pause automatically
+when neither the dashboard nor widget is visible (a minimized dashboard counts
+as unavailable) and resume when either window is visible, if preferences allow.
+Clear allows a faint decorative wave while keeping its base background at 0%.
 
 Enable an optional charge limit with its checkbox, or disable it to leave the
 limit unset. Manual limits are local fallback values and never change the station.
@@ -145,7 +149,10 @@ Choose the application's local `.exe` or Windows shortcut, configure its CLI
 commands and profiles, then enable the integration and save. Modules can be
 edited, exported, or removed without rebuilding the application.
 
-MSI Afterburner is included only as a removable example, disabled by default.
+To start from the [CLI integration template](examples/integration.template.json),
+download it, fill in `label` and `executable`, and use **Import JSON**. Give
+each integration a distinct `id`. The template starts disabled. Configure the
+commands, profiles, and automation conditions you need before enabling it.
 
 Each integration has independent Auto settings and ordered rules. Application
 rules take priority over system rules; the first matching rule wins. Auto waits
@@ -163,9 +170,9 @@ Successful command dispatch does not confirm that an application applied a profi
 The last successful profile is saved locally for each integration. Auto avoids
 resending it after sleep or restarting EcoFlow Monitor while the same target
 process is still running. Restarting the target application requires a new
-application of the matching profile. Manual MSI **Apply profile** can resend it.
-After a failure, Auto makes one new attempt when the matching profile changes,
-the target becomes available again, or Windows resumes with fresh readings.
+application of the matching profile. Auto can recover from a permission failure
+once an approved helper connects. A command that may already have run requires
+an explicit retry of that profile.
 
 Integration rules use Windows process events when available. A shared check
 every two seconds covers process discovery if the event subscription is unavailable.
@@ -299,6 +306,7 @@ change is needed. Submit the JSON file to this project on GitHub.
 | Package | Purpose |
 | --- | --- |
 | PySide6 | Desktop interface |
+| atomicshm | RTSS OSD synchronization on Windows; [MIT license](https://pypi.org/project/atomicshm/0.1.0/) |
 | Inter | Bundled interface font; [SIL Open Font License](ecoflow_monitor/ui/assets/fonts/OFL.txt) |
 | httpx | Official EcoFlow HTTPS requests |
 | paho-mqtt | EcoFlow MQTT telemetry over TLS |
@@ -309,6 +317,6 @@ change is needed. Submit the JSON file to this project on GitHub.
 | pytest-xdist | Parallel tests only |
 
 Credentials and global hotkeys use Windows APIs. This independent project is not
-affiliated with EcoFlow or MSI.
+affiliated with EcoFlow.
 
 </details>

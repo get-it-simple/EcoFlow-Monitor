@@ -211,6 +211,10 @@ class AutomationGate(Generic[ProfileKey]):
         self._failed = not success
         self._confirmed = False
 
+    def allow_retry(self, slot: ProfileKey) -> None:
+        if slot == self._candidate:
+            self._failed = False
+
     def next_evaluation(self, observed: ProfileKey | None) -> float:
         if self._candidate is None or self._failed or self._candidate in (observed, self._requested):
             return math.inf

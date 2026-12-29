@@ -12,6 +12,7 @@ from qt_helpers import close_runtime
 from ecoflow_monitor import i18n
 from ecoflow_monitor.adapters.ecoflow import normalize_telemetry
 from ecoflow_monitor.application import Application
+from ecoflow_monitor.controller import Controller
 from ecoflow_monitor.domain import ConnectionState, Telemetry
 from ecoflow_monitor.motion import RoleTransition, ValueTransition, derive_motion
 from ecoflow_monitor.settings import AppSettings, SettingsStore
@@ -19,6 +20,7 @@ from ecoflow_monitor.ui.tokens import MOTION
 from ecoflow_monitor.ui.motion import wave
 from ecoflow_monitor.ui.motion import MotionSurface
 from ecoflow_monitor.ui.common import status_text
+from ecoflow_monitor.system_activity import SystemActivity
 
 
 def snapshot(incoming=640, outgoing=185, **changes):
@@ -163,32 +165,97 @@ def test_animation_frames_never_change_readings_or_save_settings(runtime, qapp):
     assert not runtime.controller.store.path.exists()
 
 
-def test_all_hidden_views_release_repaint_timer_and_resume_shared_phase(runtime, qapp):
+def test_motion_requires_an_application_surface_and_resumes_latest_state(runtime, qapp):
     live(runtime)
     runtime.controller.update_preferences(widget=replace(runtime.controller.settings.widget, enabled=True))
     runtime.open_dashboard(0)
+    runtime.widget.show()
     qapp.processEvents()
-    assert runtime.motion_driver._timer.isActive()
-    runtime.controller.update_preferences(widget=replace(runtime.controller.settings.widget, enabled=False))
     runtime.dashboard.request_visibility(False)
     qapp.processEvents()
-    assert not runtime.motion_driver._timer.isActive(), [(type(view).__name__, view.window().objectName()) for view in runtime.motion_driver._views if runtime.motion_driver.visible(view)]
-    runtime.controller.update_preferences(widget=replace(runtime.controller.settings.widget, enabled=True))
+    assert runtime.motion_driver.enabled and runtime.motion_driver._timer.isActive()
+
+    phase = runtime.motion_driver.phase("fieldWave")
+    runtime.widget.hide()
+    runtime.controller.update_widget(enabled=False)
     qapp.processEvents()
-    assert runtime.motion_driver._timer.isActive()
+    assert not runtime.motion_driver.enabled
+    assert not runtime.motion_driver._timer.isActive()
+    runtime.test_clock[0] += 1.5
+    live(runtime, incoming=0, outgoing=900)
+    qapp.processEvents()
+    assert not runtime.motion_driver.enabled
+    assert runtime.motion_driver.roles["battery"].sample(runtime.motion_driver.now())[0] is None
+    assert runtime.motion_driver.error_started is None
+
+    runtime.open_dashboard(0)
+    qapp.processEvents()
+    driver = runtime.motion_driver
+    assert driver.enabled and driver._timer.isActive()
+    assert driver.state.mode == "discharging"
+    assert driver.values["input_share"].value(driver.now()) == driver.state.input_share
+    assert driver.state.input_share == 0
+    assert driver.phase("fieldWave") == pytest.approx((runtime.test_clock[0] * 1000 % MOTION["timing"]["fieldWave"]) / MOTION["timing"]["fieldWave"])
+    assert driver.phase("fieldWave") != phase
+
+    runtime.dashboard.showMinimized()
+    qapp.processEvents()
+    assert runtime.dashboard.isMinimized()
+    assert not runtime.widget.isVisible()
+    assert not driver.enabled and not driver._timer.isActive()
+    runtime.controller.update_widget(enabled=True)
+    qapp.processEvents()
+    assert runtime.dashboard.isMinimized()
+    assert runtime.widget.isVisible()
+    assert driver.enabled and driver._timer.isActive()
+    runtime.controller.update_widget(enabled=False)
+    qapp.processEvents()
+    assert runtime.dashboard.isMinimized()
+    assert not runtime.widget.isVisible()
+    assert not driver.enabled and not driver._timer.isActive()
+    runtime.dashboard.showNormal()
+    qapp.processEvents()
+    assert driver.enabled and driver._timer.isActive()
+
+    runtime.dashboard.request_visibility(False)
+    runtime.controller.update_widget(enabled=True)
+    qapp.processEvents()
+    assert driver.enabled and driver._timer.isActive()
+    runtime.controller.update_widget(enabled=False)
+    qapp.processEvents()
+    assert not runtime.widget.isVisible()
+    assert not runtime.dashboard.isVisible()
+    assert not driver.enabled and not driver._timer.isActive()
+
+    runtime.open_dashboard(0)
+    qapp.processEvents()
+    assert runtime.dashboard.isVisible() and not runtime.dashboard.isMinimized()
+    assert driver.enabled and driver._timer.isActive()
 
 
 def test_destroyed_subscriber_can_be_retained_by_python_without_later_callbacks(runtime, qapp):
-    live(runtime)
-    surface = MotionSurface(runtime.controller, "input")
-    surface.show()
-    qapp.processEvents()
-    assert runtime.motion_driver._timer.isActive()
-    surface.deleteLater()
-    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
-    runtime.motion_driver.refresh()
-    runtime.motion_driver.tick()
-    assert not runtime.motion_driver._timer.isActive()
+    controller = Controller(runtime.controller.store, clock=lambda: 1000)
+    previous_system_animations = qapp.property("system_animations")
+    qapp.setProperty("system_animations", True)
+    try:
+        controller.telemetry = snapshot()
+        controller.connection = ConnectionState.LIVE
+        controller.changed.emit()
+        surface = MotionSurface(controller, "input")
+        surface.show()
+        qapp.processEvents()
+        driver = controller.motion_driver
+        assert driver._timer.isActive()
+        surface.deleteLater()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        driver.refresh()
+        driver.tick()
+        assert not driver._timer.isActive()
+    finally:
+        if hasattr(controller, "motion_driver"):
+            controller.motion_driver.stop()
+        controller.stop()
+        qapp.setProperty("system_animations", previous_system_animations)
 
 
 def test_delayed_frame_stops_energy_and_reports_stale_without_new_api_data(runtime):
@@ -278,6 +345,8 @@ def test_animation_menu_preference_survives_settings_cancel_and_system_gate(runt
     assert not runtime.controller.settings.animations
     assert not SettingsStore(runtime.controller.store.path).load().animations
 
+    runtime.open_dashboard(0)
+    qapp.processEvents()
     qapp.setProperty("system_animations", False)
     runtime.widget.overlay.menu.aboutToShow.emit()
     widget_action = next(action for action in runtime.widget.overlay.menu.actions()
@@ -286,15 +355,33 @@ def test_animation_menu_preference_survives_settings_cancel_and_system_gate(runt
     assert runtime.controller.settings.animations
     assert not runtime.motion_driver.enabled
     assert not runtime.motion_driver._timer.isActive()
+    assert widget_action.isChecked()
     assert SettingsStore(runtime.controller.store.path).load().animations
+    runtime.controller.set_system_activity(SystemActivity(locked=True))
+    assert not runtime.motion_driver.enabled
+    assert widget_action.isChecked()
+    assert SettingsStore(runtime.controller.store.path).load().animations
+    runtime.controller.set_system_activity(SystemActivity())
     qapp.setProperty("system_animations", True)
     assert runtime.motion_driver.enabled
 
 
-def test_same_error_never_replays_entry_and_recovery_allows_new_entry(runtime):
+def test_same_error_never_replays_entry_and_recovery_allows_new_entry(runtime, qapp):
+    runtime.controller.connection = ConnectionState.API_ERROR
+    runtime.controller.changed.emit()
+    assert runtime.motion_driver.error_started is None
+    runtime.open_dashboard(0)
+    qapp.processEvents()
+    assert runtime.motion_driver.error_started is None
+    runtime.test_clock[0] += 5
+    runtime.controller.changed.emit()
+    assert runtime.motion_driver.error_started is None
+
+    live(runtime)
     runtime.controller.connection = ConnectionState.API_ERROR
     runtime.controller.changed.emit()
     started = runtime.motion_driver.error_started
+    assert started is not None
     runtime.test_clock[0] += 5
     runtime.controller.changed.emit()
     assert runtime.motion_driver.error_started == started

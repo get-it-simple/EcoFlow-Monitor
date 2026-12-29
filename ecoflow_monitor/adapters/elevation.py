@@ -59,6 +59,7 @@ class ElevatedSession:
         self.connection = None
         self.handle = None
         self._lock = threading.Lock()
+        self._state_lock = threading.Lock()
         self._closed = threading.Event()
 
     def matches(self, module):
@@ -66,7 +67,8 @@ class ElevatedSession:
 
     @property
     def ready(self) -> bool:
-        return not self._closed.is_set() and self.connection is not None and self.handle is not None and process_running(self.handle)
+        with self._state_lock:
+            return not self._closed.is_set() and self.connection is not None and self.handle is not None and process_running(self.handle)
 
     def start(self, current=None):
         from ecoflow_monitor.system_activity import ActivityCancelled
@@ -117,27 +119,36 @@ class ElevatedSession:
 
     def run(self, args, *, template=None, values=None):
         with self._lock:
-            if self._closed.is_set() or self.connection is None:
-                raise OSError("Elevated helper is disconnected")
+            with self._state_lock:
+                connection = self.connection
+                if (self._closed.is_set() or connection is None or self.handle is None
+                        or not process_running(self.handle)):
+                    raise OSError("Elevated helper is disconnected")
             try:
                 request = {"args": list(args)} if template is None else {"template": template, "values": values}
-                send(self.connection, request)
-                response = receive(self.connection)
-                if not isinstance(response, dict) or set(response) != {"exit_code", "winerror", "error"}:
+                send(connection, request)
+                response = receive(connection)
+                if (not isinstance(response, dict) or set(response) != {"exit_code", "winerror", "error"}
+                        or not isinstance(response["error"], str)
+                        or any(response[key] is not None and type(response[key]) is not int for key in ("exit_code", "winerror"))
+                        or not response["error"] and (response["exit_code"] != 0 or response["winerror"] is not None)):
                     raise ValueError("Invalid helper response")
                 return response
-            except (OSError, EOFError, ValueError, TimeoutError):
+            except (OSError, EOFError, ValueError):
                 self.close()
                 raise
 
     def close(self):
-        self._closed.set()
-        if self.connection is not None:
-            self.connection.close()
-            self.connection = None
-        if self.handle is not None:
-            close_handle(self.handle)
-            self.handle = None
+        with self._state_lock:
+            self._closed.set()
+            connection, self.connection = self.connection, None
+            handle, self.handle = self.handle, None
+        try:
+            if connection is not None:
+                connection.close()
+        finally:
+            if handle is not None:
+                close_handle(handle)
 
 
 def serve(connection):
@@ -157,7 +168,8 @@ def serve(connection):
         args = resolve_approved_command(request, module, executable, allowed, templates)
         observation = adapter.inspect(module)
         if not observation.ready or observation.executable != executable:
-            send(connection, {"exit_code": None, "winerror": None, "error": observation.availability})
+            reason = "integration_cancelled" if observation.ready else observation.detail or observation.availability
+            send(connection, {"exit_code": None, "winerror": None, "error": reason})
             continue
         try:
             result = subprocess.run(args, shell=False, timeout=5, creationflags=subprocess.CREATE_NO_WINDOW,

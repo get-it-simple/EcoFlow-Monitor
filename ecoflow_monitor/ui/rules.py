@@ -110,11 +110,11 @@ class RuleDialog(DesignDialog):
                 self.error.setText(t("invalid_executable"))
 
     def draft(self, validate_path=False):
-        path = self.path.text().strip() if self.application else ""
-        if self.application and not path:
+        path = self.path.text() if self.application else ""
+        if self.application and not path.strip():
             raise ValueError(t("invalid_executable"))
-        if path and validate_path:
-            path = local_executable(path)
+        if path and validate_path and (self.creating or path != self.original.executable):
+            path = local_executable(path.strip())
         rule = replace(self.original, executable=path, enabled=self.enabled.isChecked(),
                        input_condition=self.input.currentData() if "input" in self.conditions else "any",
                        min_soc=self.minimum.value() if "soc" in self.conditions and self.minimum.value() >= 0 else None,

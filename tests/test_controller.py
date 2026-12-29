@@ -6,6 +6,7 @@ import time
 
 import httpx
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import wait_until as wait_for_condition
 
 from ecoflow_monitor.adapters.ecoflow import Credentials, EcoFlowClient, EcoFlowError
@@ -15,7 +16,7 @@ from ecoflow_monitor.diagnostics import DiagnosticLog
 from ecoflow_monitor.domain import ConnectionState, Telemetry
 from ecoflow_monitor.integrations import IntegrationRule
 from ecoflow_monitor.adapters.integrations import IntegrationObservation, TransitionResult
-from ecoflow_monitor.settings import SettingsStore
+from ecoflow_monitor.settings import AppSettings, SettingsStore
 from ecoflow_monitor.system_activity import SystemActivity
 
 
@@ -43,7 +44,7 @@ class FakeIntegrationAdapter:
         return IntegrationObservation("integration_ready")
 
     def transition(self, module, previous, target, current):
-        self.commands.append(target.slot)
+        self.commands.append(target.id)
         return TransitionResult(True, 1)
 
 
@@ -57,7 +58,9 @@ def wait_for_first_mqtt_deadline(qapp, controller, streams):
 
 @pytest.fixture
 def controller(tmp_path, qapp):
-    instance = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), FakeIntegrationAdapter())
+    store = SettingsStore(tmp_path / "settings.json")
+    store.save(replace(AppSettings(), integrations=(demo_integration(),)))
+    instance = Controller(store, MemoryCredentials(), FakeIntegrationAdapter())
     yield instance
     instance.stop()
     qapp.processEvents()
@@ -66,7 +69,7 @@ def controller(tmp_path, qapp):
 def test_disabled_integration_has_no_process_watcher(controller):
     controller.tick()
     assert controller.integration_adapter.inspections == 0
-    assert controller.integration_states["afterburner"].observation.availability == "integration_disabled"
+    assert controller.integration_states["demo"].observation.availability == "integration_disabled"
 
 
 @pytest.fixture
@@ -642,17 +645,17 @@ def test_dashboard_displays_the_current_transport(controller, mqtt_monitor, qapp
 
 def test_manual_profile_turns_auto_off_before_external_command(controller, qapp):
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True),)))
-    controller.integration_states["afterburner"].observation = IntegrationObservation("integration_ready")
-    controller.request_profile("afterburner", "profile_3")
-    assert controller.module("afterburner").auto_enabled is False
-    wait_until(qapp, lambda: "dispatch:afterburner" not in controller._active)
-    assert controller.integration_adapter.commands == [3]
-    assert controller.integration_states["afterburner"].requested_profile == "profile_3" and controller.integration_states["afterburner"].result.success
+    controller.integration_states["demo"].observation = IntegrationObservation("integration_ready")
+    controller.request_profile("demo", "profile_3")
+    assert controller.module("demo").auto_enabled is False
+    wait_until(qapp, lambda: "dispatch:demo" not in controller._active)
+    assert controller.integration_adapter.commands == ["profile_3"]
+    assert controller.integration_states["demo"].requested_profile == "profile_3" and controller.integration_states["demo"].result.success
 
 
 def test_offline_automation_cannot_dispatch(controller):
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True, system_rules=(IntegrationRule("s", "profile_5"),)),)))
-    controller.integration_states["afterburner"].observation = IntegrationObservation("integration_ready")
+    controller.integration_states["demo"].observation = IntegrationObservation("integration_ready")
     controller.telemetry = Telemetry(0, 200, 80, 100, time.monotonic())
     controller.connection = ConnectionState.API_ERROR
     controller.tick()
@@ -660,16 +663,16 @@ def test_offline_automation_cannot_dispatch(controller):
     assert controller.runtime is None
 
 
-def test_manual_retry_of_msi_slot_sends_again(controller, qapp):
+def test_manual_apply_skips_already_active_profile(controller, qapp):
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True),)))
-    state = controller.integration_states["afterburner"]
+    state = controller.integration_states["demo"]
     state.observation = IntegrationObservation("integration_ready")
     for _ in range(2):
-        controller.request_profile("afterburner", "profile_5")
-        wait_until(qapp, lambda: "dispatch:afterburner" not in controller._active)
-    assert controller.integration_adapter.commands == [5, 5]
+        controller.request_profile("demo", "profile_5")
+        wait_until(qapp, lambda: "dispatch:demo" not in controller._active)
+    assert controller.integration_adapter.commands == ["profile_5"]
     assert state.active_profile == "profile_5"
-    assert state.requested_profile == "profile_5" and state.result.success
+    assert state.requested_profile == "profile_5"
 
 
 def test_bad_credentials_discovery_does_not_replace_live_monitor_state(controller, qapp):
@@ -733,18 +736,18 @@ def test_automatic_dispatch_stability_suspension_and_recovery(controller, qapp):
     now = [100.0]
     controller.clock = lambda: now[0]
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True, system_rules=(IntegrationRule("system", "profile_5"),)),)))
-    controller.integration_states["afterburner"].observation = IntegrationObservation("integration_ready")
+    controller.integration_states["demo"].observation = IntegrationObservation("integration_ready")
     controller.telemetry = Telemetry(0, 200, 80, 100, now[0])
     controller.connection = ConnectionState.LIVE
     controller.tick()
     assert controller.integration_adapter.commands == []
     now[0] = 105
     controller.tick()
-    wait_until(qapp, lambda: "dispatch:afterburner" not in controller._active)
-    assert controller.integration_adapter.commands == [5]
+    wait_until(qapp, lambda: "dispatch:demo" not in controller._active)
+    assert controller.integration_adapter.commands == ["profile_5"]
     now[0] = 120
     controller.tick()
-    assert controller.integration_adapter.commands == [5]
+    assert controller.integration_adapter.commands == ["profile_5"]
     now[0] = 195
     controller.tick()
     assert not controller.fresh and controller.connection == ConnectionState.STALE
@@ -753,8 +756,8 @@ def test_automatic_dispatch_stability_suspension_and_recovery(controller, qapp):
     controller.tick()
     now[0] = 200
     controller.tick()
-    wait_until(qapp, lambda: "dispatch:afterburner" not in controller._active)
-    assert controller.integration_adapter.commands == [5]
+    wait_until(qapp, lambda: "dispatch:demo" not in controller._active)
+    assert controller.integration_adapter.commands == ["profile_5"]
 
 
 def test_unexpected_automatic_dispatch_error_does_not_loop(controller, qapp):
@@ -764,17 +767,17 @@ def test_unexpected_automatic_dispatch_error_does_not_loop(controller, qapp):
         raise RuntimeError("Synthetic external failure")
     controller.integration_adapter.transition = fail
     controller.apply_settings(replace(controller.settings, integrations=(replace(controller.settings.integrations[0], enabled=True, auto_enabled=True, system_rules=(IntegrationRule("system", "profile_5"),)),)))
-    controller.integration_states["afterburner"].observation = IntegrationObservation("integration_ready")
+    controller.integration_states["demo"].observation = IntegrationObservation("integration_ready")
     controller.telemetry = Telemetry(0, 200, 80, 100, now[0])
     controller.connection = ConnectionState.LIVE
     controller.tick()
     now[0] = 105
     controller.tick()
-    wait_until(qapp, lambda: "dispatch:afterburner" not in controller._active)
+    wait_until(qapp, lambda: "dispatch:demo" not in controller._active)
     assert controller.notice == "profile_failed"
     now[0] = 120
     controller.tick()
-    assert "dispatch:afterburner" not in controller._active
+    assert "dispatch:demo" not in controller._active
 
 
 def test_failed_preferences_save_keeps_old_credentials_and_discards_new_target(controller, monkeypatch):

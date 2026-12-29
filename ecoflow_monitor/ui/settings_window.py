@@ -32,7 +32,7 @@ from ecoflow_monitor.ui.onepassword import OnePasswordPanel
 from ecoflow_monitor.ui.credential_renewal import CredentialRenewalBanner
 from ecoflow_monitor.ui.focus import FocusBinding
 from ecoflow_monitor.ui.localization import TranslationBinding
-from ecoflow_monitor.ui.dialogs import LanguageGuideDialog
+from ecoflow_monitor.ui.dialogs import LanguageGuideDialog, confirm
 from ecoflow_monitor.ui.device_profiles import DeviceProfilesPanel
 from ecoflow_monitor.ui.appearance_examples import AppearanceExample, HoverExamples, SummaryOrderEditor, sample_reading
 from ecoflow_monitor.ui.tokens import SPACE
@@ -111,19 +111,22 @@ class SettingsWindow(QDialog):
         self._log_reveal_failed = False
         self.tabs.currentChanged.connect(self.refresh_visible_log_status)
         self.connection_tabs.currentChanged.connect(self.refresh_visible_log_status)
+        self.connection_tabs.currentChanged.connect(self._refresh_external_sensor_registration)
         controller.preferences_changed.connect(self.refresh_visible_log_status)
         if controller.diagnostics is not None:
             controller.diagnostics.status.changed.connect(self.refresh_visible_log_status, Qt.ConnectionType.QueuedConnection)
         self._refresh_log_status()
         install_scrollbars(self)
 
-    def _tab(self, title: str, show_title=True):
+    def _tab(self, title: str, show_title=True, *, reserve_vertical_scrollbar=False):
         body = QWidget()
         layout = QVBoxLayout(body)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         layout.setSizeConstraint(QLayout.SizeConstraint.SetMinimumSize)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        if reserve_vertical_scrollbar:
+            scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         scroll.setWidget(body)
         layout.setContentsMargins(32, 24, 32, 24)
         layout.setSpacing(24)
@@ -147,7 +150,9 @@ class SettingsWindow(QDialog):
             content.setSpacing(24)
             content.setAlignment(Qt.AlignmentFlag.AlignTop)
             content.setAlignment(Qt.AlignmentFlag.AlignTop)
-            self.connection_tabs.addTab(body, t(key))
+            tab_index = self.connection_tabs.addTab(body, t(key))
+            if key == "connection_service":
+                self.service_tab_index = tab_index
             bodies[key] = content
         layout.addStretch()
         layout = bodies["connection_service"]
@@ -163,8 +168,10 @@ class SettingsWindow(QDialog):
         self.mqtt_renew_status = hint("")
         layout.addWidget(self.mqtt_renew_status)
         self.controller.changed.connect(self._refresh_telemetry_source)
-        self.export_section = self._export_section()
-        layout.addWidget(self.export_section)
+        self.sensor_output_section = self._build_sensor_output_section()
+        self.http_export_section = self._build_http_export_section()
+        layout.addWidget(self.sensor_output_section)
+        layout.addWidget(self.http_export_section)
         layout.addWidget(hint(t("connection_description")))
         self.credential_renewal = CredentialRenewalBanner(self.controller, self)
         layout.addWidget(self.credential_renewal)
@@ -290,8 +297,35 @@ class SettingsWindow(QDialog):
         layout.addWidget(self.log_status)
         layout.addStretch()
 
-    def _export_section(self):
-        section = CollapsibleSection(t("export_title"), self)
+    def _build_sensor_output_section(self) -> CollapsibleSection:
+        section = CollapsibleSection(t("export_sensor_output_title"), self)
+        section.content.addWidget(hint(t("export_sensor_output_description")))
+        self.rtss_mode = QComboBox()
+        self.rtss_mode.setAccessibleName(t("export_rtss_mode"))
+        for mode in ("off", "rtss", "external"):
+            self.rtss_mode.addItem(t(f"export_rtss_mode_{mode}"), mode)
+        section.content.addWidget(SettingRow(t("export_rtss_mode"), self.rtss_mode))
+        self.rtss_status = hint("")
+        section.content.addWidget(self.rtss_status)
+        self.external_hint = hint(t("export_external_hint"))
+        section.content.addWidget(self.external_hint)
+        self.register_sensors = action(t("export_external_register"), self.controller.register_external_sensors)
+        self.register_sensors.setAccessibleName(t("export_external_register"))
+        self.register_sensors.enable_wrapping()
+        section.content.addWidget(self.register_sensors, 0, Qt.AlignmentFlag.AlignLeft)
+        self.unregister_sensors = action(t("export_external_unregister"), self._confirm_unregister_external_sensors)
+        self.unregister_sensors.setAccessibleName(t("export_external_unregister"))
+        self.unregister_sensors.enable_wrapping()
+        section.content.addWidget(self.unregister_sensors, 0, Qt.AlignmentFlag.AlignLeft)
+        self.external_setup_status = hint("")
+        section.content.addWidget(self.external_setup_status)
+        self.rtss_mode.currentIndexChanged.connect(self._refresh_rtss_status)
+        self.controller.changed.connect(self._refresh_rtss_status)
+        return section
+
+    def _build_http_export_section(self) -> CollapsibleSection:
+        section = CollapsibleSection(t("export_http_title"), self)
+        section.content.addWidget(hint(t("export_http_description")))
         self.export_enabled = Switch()
         self.export_enabled.setAccessibleName(t("export_enabled"))
         section.content.addWidget(SettingRow(t("export_enabled"), self.export_enabled))
@@ -327,6 +361,47 @@ class SettingsWindow(QDialog):
         self.export_mode.currentIndexChanged.connect(lambda: self.export_interval.setEnabled(self.export_mode.currentData() == "interval"))
         return section
 
+    def _refresh_rtss_status(self):
+        mode = self.rtss_mode.currentData()
+        external = mode == "external"
+        if mode != self.controller.settings.telemetry_export.rtss_mode:
+            key = "export_rtss_pending"
+        else:
+            status = self.controller.rtss_status
+            if external and status in {"waiting", "unavailable", "registration_required"}:
+                key = f"export_external_status_{status}"
+            elif status in {"off", "waiting", "waiting_data", "publishing", "unavailable"}:
+                key = f"export_rtss_status_{status}"
+            else:
+                key = "export_external_status_unavailable" if external else "export_rtss_status_unavailable"
+        self.rtss_status.setText(t(key))
+        setup = self.controller.external_registration_status
+        removal_feedback = setup in {
+            "unregistering", "unregistered", "unregistration_cancelled",
+            "unregistration_failed", "unregistration_setup_missing",
+        }
+        setup_feedback = setup in {"registering", "registration_cancelled", "registration_failed", "setup_missing", "registered"}
+        self.external_hint.setVisible(external)
+        self.register_sensors.setVisible(external)
+        busy = setup in {"registering", "unregistering"}
+        self.register_sensors.setEnabled(not busy and setup != "registered")
+        availability = self.controller.external_registration_availability
+        self.unregister_sensors.setVisible(availability in {"current", "legacy", "unknown"} or setup == "unregistering")
+        self.unregister_sensors.setEnabled(not busy)
+        self.external_setup_status.setVisible((setup_feedback and external) or removal_feedback)
+        self.external_setup_status.setText(t(f"export_external_status_{setup}") if setup_feedback or removal_feedback else "")
+
+    def _confirm_unregister_external_sensors(self):
+        if confirm(
+            self, t("export_external_unregister_confirmation"),
+            title_key="export_external_unregister_title", action_label_key="export_external_unregister",
+        ):
+            self.controller.unregister_external_sensors()
+
+    def _refresh_external_sensor_registration(self, index=None):
+        if index is None or index == self.service_tab_index:
+            self.controller.refresh_external_sensor_registration()
+
     def _refresh_export_status(self):
         service = self.controller.telemetry_export
         preferences = self.controller.settings.telemetry_export
@@ -339,6 +414,7 @@ class SettingsWindow(QDialog):
         self.export_status.setText(status)
 
     def _load_export_draft(self, settings):
+        self.rtss_mode.setCurrentIndex(self.rtss_mode.findData(settings.rtss_mode))
         self.export_enabled.setChecked(settings.enabled)
         self.export_mode.setCurrentIndex(self.export_mode.findData(settings.mode))
         self.export_controls.setEnabled(settings.enabled)
@@ -348,11 +424,13 @@ class SettingsWindow(QDialog):
         for name, control in self.export_switches.items():
             control.setChecked(getattr(settings, name))
         self._refresh_export_status()
+        self._refresh_rtss_status()
 
     def _export_preferences(self):
         return ExportPreferences(
             enabled=self.export_enabled.isChecked(), mode=self.export_mode.currentData(),
             port=int(self.export_port.value()), interval_seconds=int(self.export_interval.value()),
+            rtss_mode=self.rtss_mode.currentData(),
             **{name: control.isChecked() for name, control in self.export_switches.items()},
         )
 
@@ -644,7 +722,7 @@ class SettingsWindow(QDialog):
         self.metrics.move_selected(direction)
 
     def _build_hotkeys(self):
-        layout = self._tab(t("hotkeys_settings"))
+        layout = self._tab(t("hotkeys_settings"), reserve_vertical_scrollbar=True)
         layout.addWidget(hint(t("hotkey_hint")))
         layout.setSpacing(32)
         self.hotkey_body = QWidget()
@@ -941,26 +1019,15 @@ class SettingsWindow(QDialog):
     def gather(self, validate_paths=True):
         current = self.controller.settings
         serial = self._selected_serial()
-        hotkeys = tuple(HotkeyBinding(action_name, editor.combo(), enabled.isChecked()) for action_name, (field, editor, enabled) in self.hotkey_rows.items())
-        previous_actions = {binding.action for binding in self._baseline.hotkeys}
-        hotkeys = tuple(binding for binding in hotkeys if binding.action in previous_actions or binding.combo or binding.enabled)
-        modules = self.integrations_editor.modules(validate_paths)
-        baseline = {module.id: module for module in self._baseline.integrations}
-        latest = {module.id: module for module in current.integrations}
-        merged = []
-        for module in modules:
-            if module.id in baseline and module.id in latest:
-                edits = {name: getattr(module, name) for name in module.__dataclass_fields__ if getattr(module, name) != getattr(baseline[module.id], name)}
-                module = replace(latest[module.id], **edits)
-            merged.append(module)
-        merged.extend(module for module in current.integrations if module.id not in baseline and module.id not in {item.id for item in modules})
+        modules = self._integration_draft(current, validate_paths)
+        hotkeys = self._hotkey_draft(current, modules)
         draft = replace(
             self._baseline, serial=serial or "", capacity_wh=self.capacity.value(),
             **self.onepassword.settings_fields(),
             **self.device_profiles.settings_fields(),
             manual_min=self.minimum.value() if self.minimum.value() >= 0 else None,
             manual_max=self.maximum.value() if self.maximum.value() >= 0 else None,
-            integrations=tuple(merged),
+            integrations=modules,
             hotkeys=hotkeys, language=self.language.currentData(), scale=self.scale.value() / 100,
             logging_mode=self.logging_mode.currentData(),
             telemetry_export=self._export_preferences(),
@@ -978,6 +1045,54 @@ class SettingsWindow(QDialog):
         )
         changes = {name: getattr(draft, name) for name in draft.__dataclass_fields__ if getattr(draft, name) != getattr(self._baseline, name)}
         return replace(current, **changes)
+
+    def _integration_draft(self, current, validate_paths):
+        baseline = {module.id: module for module in self._baseline.integrations}
+        latest = {module.id: module for module in current.integrations}
+        merged = []
+        for module in self.integrations_editor.modules():
+            previous = baseline.get(module.id)
+            if previous is not None and module.id not in latest:
+                continue
+            if validate_paths:
+                module = self.integrations_editor.normalize_executables(module, previous)
+            if previous is not None:
+                live = latest[module.id]
+                edits = {name: getattr(module, name) for name in module.__dataclass_fields__ if getattr(module, name) != getattr(previous, name)}
+                for field in ("application_rules", "system_rules"):
+                    if field in edits:
+                        edits[field] = self._merge_rules(edits[field], getattr(previous, field), getattr(live, field))
+                module = replace(live, **edits)
+            merged.append(module)
+        draft_ids = {module.id for module in merged}
+        merged.extend(module for identity, module in latest.items() if identity not in baseline and identity not in draft_ids)
+        return tuple(merged)
+
+    @staticmethod
+    def _merge_rules(draft, baseline, current):
+        previous = {rule.id: rule for rule in baseline}
+        latest = {rule.id: rule for rule in current}
+        merged = []
+        for rule in draft:
+            old = previous.get(rule.id)
+            if old is None:
+                merged.append(rule)
+            elif rule.id in latest:
+                edits = {name: getattr(rule, name) for name in rule.__dataclass_fields__ if getattr(rule, name) != getattr(old, name)}
+                merged.append(replace(latest[rule.id], **edits))
+        draft_ids = {rule.id for rule in merged}
+        merged.extend(rule for identity, rule in latest.items() if identity not in previous and identity not in draft_ids)
+        return tuple(merged)
+
+    def _hotkey_draft(self, current, modules):
+        baseline = {binding.action: binding for binding in self._baseline.hotkeys}
+        merged = {binding.action: binding for binding in current.hotkeys}
+        for name, (_, editor, enabled) in self.hotkey_rows.items():
+            binding = HotkeyBinding(name, editor.combo(), enabled.isChecked())
+            if binding != baseline.get(name, HotkeyBinding(name)):
+                merged[name] = binding
+        actions = set(hotkey_actions(modules))
+        return tuple(binding for name, binding in merged.items() if name in actions)
 
     def _overlay_draft(self, kind):
         baseline = self._baseline.widget.overlay
@@ -1053,9 +1168,10 @@ class SettingsWindow(QDialog):
         try:
             draft = self.gather()
             validate_bindings(draft.hotkeys)
+            credentials = self._entered_credentials()
             if self.preflight is not None:
                 rollback = self.preflight(draft)
-            self.controller.apply_settings(draft, self._entered_credentials(), profile_catalog=self.device_profiles.catalog)
+            self.controller.apply_settings(draft, credentials, profile_catalog=self.device_profiles.catalog)
             name = self._loaded_device_names.get(draft.serial)
             if name:
                 self.controller.metadata.remember_name(draft.serial, name)
@@ -1156,6 +1272,7 @@ class SettingsWindow(QDialog):
 
     def showEvent(self, event):
         super().showEvent(event)
+        self._refresh_external_sensor_registration()
         self.refresh_visible_log_status()
         self.integrations_section.set_expanded(True)
         self._fit_content()

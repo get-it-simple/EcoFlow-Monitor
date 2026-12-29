@@ -13,7 +13,7 @@ from ecoflow_monitor.i18n import t
 from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, Reaction, template_tokens
 from ecoflow_monitor.ui.common import ActionButton, action, clamp_window, hint, profile_tooltip
 from ecoflow_monitor.ui.sections import CollapsibleSection
-from ecoflow_monitor.ui.components import ActionLayout, ContentTabs, DataTable, DesignDialog, FormLayout as QFormLayout, NumberField, SelectField as QComboBox, SettingRow, Switch, TextArea
+from ecoflow_monitor.ui.components import ActionLayout, ContentTabs, DataTable, DesignDialog, FormLayout as QFormLayout, SelectField as QComboBox, SettingRow, Switch, TextArea
 from ecoflow_monitor.ui.integration_creation import IntegrationCreationDialog
 from ecoflow_monitor.ui.integration_tokens import ProfileTokenDialog
 from ecoflow_monitor.ui.reference_style import icon_path
@@ -130,16 +130,10 @@ class ProfileDialog(DesignDialog):
         self.identity = QLineEdit(profile.id if profile else uuid.uuid4().hex)
         self.identity.setReadOnly(profile is not None)
         self.label = QLineEdit(profile.label if profile else "")
-        self.slot = NumberField()
-        self.slot.setDecimals(0)
-        self.slot.setRange(1, 5)
-        self.slot.setValue(profile.slot if profile and profile.slot else 1)
         self.technical_details = TextArea(profile.technical_details if profile else "")
         self.technical_details.setPlaceholderText(t("profile_technical_details_hint"))
         self.technical_details.setProperty("wide_field", "long")
         form.addRow(t("name"), self.label)
-        if module.driver == "afterburner":
-            form.addRow(t("profile_number"), self.slot)
         form.addRow(t("profile_technical_details"), self.technical_details)
         layout.addLayout(form)
         advanced = CollapsibleSection(t("profile_technical_id"))
@@ -234,7 +228,7 @@ class ProfileDialog(DesignDialog):
     def draft_profile(self):
         reactions = {name: Reaction(toggle.isChecked(), tuple(line.strip() for line in editor.toPlainText().splitlines() if line.strip())) for name, (toggle, editor) in self.reactions.items()}
         profile = IntegrationProfile(self.identity.text().strip(), self.label.text().strip(), **reactions,
-                                     slot=int(self.slot.value()) if self.module.driver == "afterburner" else None,
+                                     slot=self.profile.slot if self.profile else None,
                                      power_pct=self.profile.power_pct if self.profile else None,
                                      technical_details=self.technical_details.toPlainText())
         profiles = tuple(item for item in self.module.profiles if self.profile is None or item.id != self.profile.id) + (profile,)
@@ -375,9 +369,9 @@ class IntegrationsEditor(QWidget):
         profiles_layout.setContentsMargins(0, 24, 0, 0)
         profiles_layout.setSpacing(24)
         profiles_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
-        self.profiles = DataTable((26, 48, 26))
+        self.profiles = DataTable((36, 64))
         self.profiles.setProperty("row_limit", 8)
-        self.profiles.setHorizontalHeaderLabels([t("integration_id"), t("name"), t("profile_number")])
+        self.profiles.setHorizontalHeaderLabels([t("integration_id"), t("name")])
         self.profiles.setAccessibleName(t("integration_profiles"))
         profile_buttons = ActionLayout()
         profile_buttons.addWidget(action(t("integration_add_profile"), lambda: self.edit_profile(False)))
@@ -451,36 +445,35 @@ class IntegrationsEditor(QWidget):
         self.select(self.selector.currentIndex())
         self.changed.emit()
 
-    def capture(self, validate_paths=False):
+    def capture(self):
         if self._index < 0:
             return
         old = self._modules[self._index]
         mapping = tuple(CliCommand(self.mapping.item(row, 0).text().strip(), self.mapping.item(row, 1).text().strip(),
                                    template_tokens("{app} " + self.mapping.item(row, 2).text())[1:]) for row in range(self.mapping.rowCount()))
-        path = self.path.text().strip()
-        if validate_paths and path:
-            path = local_executable(path)
+        path = self.path.text()
         module = replace(old, label=self.label.text().strip(), enabled=self.enabled.isChecked(), executable=path,
                          allow_launch=self.allow_launch.isChecked(),
                          conditions=tuple(name for name, control in self.conditions.items() if control.isChecked()),
                          mapping=mapping, profiles=self._profiles,
-                         application_rules=self.application_rules.rules(validate_paths),
-                         system_rules=self.system_rules.rules(validate_paths))
-        if validate_paths:
-            module.validate()
+                         application_rules=self.application_rules.rules(),
+                         system_rules=self.system_rules.rules())
         self._modules[self._index] = module
 
-    def modules(self, validate_paths=False):
-        self.capture(validate_paths)
-        result = []
-        for module in self._modules:
-            if validate_paths:
-                path = local_executable(module.executable) if module.executable else ""
-                rules = tuple(replace(rule, executable=local_executable(rule.executable)) for rule in module.application_rules)
-                module = replace(module, executable=path, application_rules=rules)
-                module.validate()
-            result.append(module)
-        return tuple(result)
+    def modules(self):
+        self.capture()
+        return tuple(self._modules)
+
+    @staticmethod
+    def normalize_executables(module, previous):
+        path = module.executable
+        if previous is None or path != previous.executable:
+            path = local_executable(path.strip()) if path.strip() else ""
+        previous_paths = {} if previous is None else {rule.id: rule.executable for rule in previous.application_rules}
+        rules = tuple(replace(rule, executable=local_executable(rule.executable))
+                      if rule.executable != previous_paths.get(rule.id) else rule
+                      for rule in module.application_rules)
+        return replace(module, executable=path, application_rules=rules)
 
     def select(self, index):
         try:
@@ -507,7 +500,6 @@ class IntegrationsEditor(QWidget):
         self.enabled.blockSignals(False)
         self.path.setText(module.executable)
         self.allow_launch.setChecked(module.allow_launch)
-        self.allow_launch.setEnabled(module.driver != "afterburner")
         for name, control in self.conditions.items():
             control.blockSignals(True)
             control.setChecked(name in module.conditions)
@@ -587,7 +579,7 @@ class IntegrationsEditor(QWidget):
         row = self.profiles.currentRow()
         self.profiles.setRowCount(len(self._profiles))
         for index, profile in enumerate(self._profiles):
-            for column, value in enumerate((profile.id, profile.label, str(profile.slot) if profile.slot else "—")):
+            for column, value in enumerate((profile.id, profile.label)):
                 item = QTableWidgetItem(value)
                 item.setToolTip(profile_tooltip(profile))
                 if column == 0:

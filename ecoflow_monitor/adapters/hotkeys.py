@@ -56,6 +56,17 @@ def validate_bindings(bindings: tuple[HotkeyBinding, ...]) -> None:
         raise HotkeyError(issues)
 
 
+def effective_assignments(bindings: tuple[HotkeyBinding, ...], actions: set[str]) -> dict[str, tuple[int, int] | str]:
+    assignments = {}
+    for binding in bindings:
+        if binding.action in actions and binding.enabled:
+            try:
+                assignments[binding.action] = parse_combo(binding.combo)
+            except ValueError:
+                assignments[binding.action] = binding.combo
+    return assignments
+
+
 class HotkeyManager(QObject, QAbstractNativeEventFilter):
     triggered = Signal(str)
 
@@ -81,6 +92,9 @@ class HotkeyManager(QObject, QAbstractNativeEventFilter):
         if app is not None and self._installed:
             app.removeNativeEventFilter(self)
         self._installed = False
+
+    def registered_assignments(self) -> dict[str, tuple[int, int]]:
+        return {action: self._combos[identifier] for identifier, action in self._bindings.items() if identifier in self._combos}
 
     def configure(self, bindings: tuple[HotkeyBinding, ...], enabled_actions: set[str]) -> tuple[str, ...]:
         active = tuple(binding for binding in bindings if binding.action in enabled_actions)

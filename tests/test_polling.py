@@ -5,6 +5,7 @@ import threading
 
 import httpx
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor import i18n
@@ -217,7 +218,7 @@ def test_large_https_retry_wait_is_clamped_to_the_qt_timer_range(sensor_controll
 
 def test_hidden_auto_requirements_are_minimal(sensor_controller, qapp):
     controller, now, calls, values, failures = sensor_controller
-    module = replace(controller.settings.integrations[0], enabled=True, auto_enabled=True,
+    module = replace(demo_integration(), enabled=True, auto_enabled=True,
                      system_rules=(IntegrationRule("low", "profile_5", max_soc=20),))
     controller.settings = replace(controller.settings, integrations=(module,))
     controller._update_demand()

@@ -6,22 +6,24 @@ from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QWidget
 import pytest
+from integration_fixtures import demo_integration, demo_settings
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor import i18n
 from ecoflow_monitor.adapters.integrations import IntegrationObservation, TransitionResult
 from ecoflow_monitor.application import Application
-from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction, afterburner_example
+from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction
 from ecoflow_monitor.telemetry_values import VALUE_UNITS
 from ecoflow_monitor.ui.integration_creation import IntegrationCreationDialog
 from ecoflow_monitor.ui.integration_tokens import ProfileTokenDialog
+from ecoflow_monitor.ui.components import LinkButton
 from ecoflow_monitor.ui.integrations import IntegrationsEditor, ProfileDialog
 from ecoflow_monitor.ui.rules import RuleDialog, RulesEditor
 
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
-    instance = Application(tmp_path / "settings.json", native=False)
+    instance = Application(demo_settings(tmp_path / "settings.json"), native=False)
     yield instance
     close_runtime(instance, qapp)
     i18n.setup("en")
@@ -55,7 +57,7 @@ def test_new_integration_is_staged_only_after_dialog_acceptance(runtime, monkeyp
 
 
 def test_creation_import_preview_and_cancel_preserve_the_existing_draft(qapp, tmp_path, monkeypatch):
-    module = replace(afterburner_example(), enabled=True, auto_enabled=True)
+    module = replace(demo_integration(), enabled=True, auto_enabled=True)
     source = tmp_path / "module.json"
     source.write_text(json.dumps(module.to_dict()), encoding="utf-8")
     monkeypatch.setattr("ecoflow_monitor.ui.integration_creation.QFileDialog.getOpenFileName", lambda *args: (str(source), ""))
@@ -79,11 +81,15 @@ def test_creation_import_preview_and_cancel_preserve_the_existing_draft(qapp, tm
         dialog.deleteLater()
 
 
-def test_creation_rejects_duplicate_example_and_invalid_executable(qapp):
-    module = afterburner_example()
+def test_creation_rejects_duplicate_import_and_invalid_executable(qapp, tmp_path, monkeypatch):
+    module = demo_integration()
+    source = tmp_path / "module.json"
+    source.write_text(json.dumps(module.to_dict()), encoding="utf-8")
+    monkeypatch.setattr("ecoflow_monitor.ui.integration_creation.QFileDialog.getOpenFileName", lambda *args: (str(source), ""))
+    monkeypatch.setattr("ecoflow_monitor.ui.integration_creation.confirm", lambda *args: True)
     dialog = IntegrationCreationDialog((module,))
     try:
-        dialog.use_example()
+        dialog.import_module()
         assert dialog.error.text() == i18n.t("integration_duplicate")
         assert dialog.module is None
         dialog.label.setText("New")
@@ -96,10 +102,28 @@ def test_creation_rejects_duplicate_example_and_invalid_executable(qapp):
         dialog.deleteLater()
 
 
+def test_creation_template_link_leaves_the_draft_intact(qapp, monkeypatch):
+    opened = []
+    monkeypatch.setattr("ecoflow_monitor.ui.integration_creation.QDesktopServices.openUrl",
+                        lambda url: opened.append(url.toString()) or True)
+    dialog = IntegrationCreationDialog(())
+    try:
+        assert dialog.label.text() == dialog.path.text() == ""
+        assert not dialog.save_button.isEnabled()
+        dialog.label.setText("Custom CLI")
+        draft = dialog.draft()
+        assert not draft.conditions
+        dialog.findChild(LinkButton).click()
+        assert opened == ["https://github.com/get-it-simple/EcoFlow-Monitor/blob/HEAD/examples/integration.template.json"]
+        assert dialog.draft() == draft and dialog.module is None
+    finally:
+        dialog.deleteLater()
+
+
 @pytest.mark.parametrize("accept", [False, True])
 def test_rule_dialog_changes_are_staged_and_keep_identity(qapp, monkeypatch, accept):
     editor = RulesEditor(False)
-    profiles = afterburner_example().profiles
+    profiles = demo_integration().profiles
     original = IntegrationRule("stable", profiles[0].id)
     editor.configure(profiles, ("input", "soc"))
     editor.set_rules((original,))
@@ -132,7 +156,7 @@ def test_rule_dialog_changes_are_staged_and_keep_identity(qapp, monkeypatch, acc
 
 
 def test_rule_validation_and_optional_limits_keep_input(qapp):
-    profiles = afterburner_example().profiles
+    profiles = demo_integration().profiles
     original = IntegrationRule("stable", profiles[0].id)
     dialog = RuleDialog(profiles, ("input", "soc"), False, original)
     try:
@@ -162,7 +186,7 @@ def test_application_rule_uses_shortcut_target_and_does_not_add_on_cancel(qapp, 
     shortcut = tmp_path / "Shortcut.lnk"
     assert QFile(str(executable)).link(str(shortcut))
     editor = RulesEditor(True)
-    editor.configure(afterburner_example().profiles, ("application", "soc"))
+    editor.configure(demo_integration().profiles, ("application", "soc"))
     monkeypatch.setattr(RuleDialog, QDialog.exec.__name__, lambda dialog: QDialog.DialogCode.Rejected)
     try:
         editor.add_application(str(shortcut))
@@ -196,7 +220,7 @@ def test_rules_without_profiles_cannot_create_dangling_references(qapp):
 
 @pytest.mark.parametrize("conditions", [(), ("input",), ("soc",)])
 def test_rule_dialog_exposes_only_declared_conditions(qapp, conditions):
-    module = afterburner_example()
+    module = demo_integration()
     dialog = RuleDialog(module.profiles, conditions, False, IntegrationRule("example", module.profiles[0].id))
     try:
         dialog.show()
@@ -314,7 +338,7 @@ def test_cli_profile_token_dialog_inserts_values_into_each_reaction(qapp, monkey
 def test_profile_token_insertion_and_validation_never_execute(qapp, monkeypatch):
     calls = []
     monkeypatch.setattr("subprocess.Popen", lambda *args, **kwargs: calls.append(args))
-    module = afterburner_example()
+    module = demo_integration()
     dialog = ProfileDialog(module, module.profiles[0])
     try:
         toggle, field = dialog.reactions["activation"]
@@ -332,7 +356,8 @@ def test_profile_token_insertion_and_validation_never_execute(qapp, monkeypatch)
         command = module.mapping[0]
         token = "{cli:" + command.id + "}"
         field.insertPlainText(" ")
-        select_profile_token(button, token, token, catalog={"{app}", *(f"{{cli:{item.id}}}" for item in module.mapping)})
+        catalog = {"{app}", *(f"{{cli:{item.id}}}" for item in module.mapping), *(f"{{value:{key}}}" for key in VALUE_UNITS)}
+        select_profile_token(button, token, token, catalog=catalog)
         assert field.toPlainText() == "{app} " + token
         field.setPlainText("{app} {cli:missing}")
         assert not dialog.save_button.isEnabled()
@@ -364,7 +389,7 @@ def test_dashboard_and_profile_show_only_intended_windows(tmp_path, qapp):
     shows = WindowShows()
     qapp.installEventFilter(shows)
     runtime = Application(tmp_path / "settings.json", native=False)
-    module = afterburner_example()
+    module = demo_integration()
     dialog = ProfileDialog(module, module.profiles[0], runtime.dashboard)
     try:
         assert shows.windows == []
@@ -394,7 +419,7 @@ def test_dashboard_activation_history_opens_updates_and_follows_selection(runtim
     monkeypatch.setattr(controller.integration_adapter, "transition", lambda *args, **kwargs: TransitionResult(True, completed=1))
     runtime.open_dashboard(0)
     monitoring = runtime.dashboard.monitoring
-    monitoring.msi_section.set_expanded(True)
+    monitoring.integration_section.set_expanded(True)
     qapp.processEvents()
 
     button = monitoring.history_button
@@ -437,7 +462,7 @@ def test_dashboard_activation_history_opens_updates_and_follows_selection(runtim
     runtime.hotkey("toggle_monitor")
     assert not dialog.isVisible()
     runtime.open_dashboard(0)
-    monitoring.msi_section.set_expanded(True)
+    monitoring.integration_section.set_expanded(True)
     button.click()
     assert second_profile.label in visible_labels()
     controller.apply_settings(replace(controller.settings, integrations=()))
@@ -461,7 +486,7 @@ def test_activation_history_scrolls_at_narrow_sizes(runtime, qapp, monkeypatch, 
         controller.request_profile(module.id, profile.id)
     runtime.open_dashboard(0)
     monitoring = runtime.dashboard.monitoring
-    monitoring.msi_section.set_expanded(True)
+    monitoring.integration_section.set_expanded(True)
     monitoring.history_button.click()
     dialog = monitoring.history_dialog
     dialog.resize(dialog.minimumSize())
@@ -520,7 +545,7 @@ def test_dialog_footer_and_wide_fields_fit_a_small_work_area(qapp, monkeypatch, 
     monkeypatch.setattr(QScreen, "availableGeometry", lambda self: QRect(0, 0, 800, 600))
     parent = QWidget()
     scaled_font(parent, scale)
-    module = afterburner_example()
+    module = demo_integration()
     try:
         for dialog in (ProfileDialog(module, module.profiles[0], parent), ProfileTokenDialog(IntegrationDefinition("cli", "Example"), parent), RuleDialog(module.profiles, module.conditions, False, IntegrationRule("example", module.profiles[0].id), parent, creating=True), IntegrationCreationDialog((), parent)):
             try:
@@ -548,7 +573,7 @@ def test_selected_command_retains_its_semantic_id_color(qapp):
     from ecoflow_monitor.ui.tokens import COLORS
     editor = IntegrationsEditor()
     editor.setStyleSheet(settings_style())
-    editor.load((afterburner_example(),))
+    editor.load((demo_integration(),))
     editor.resize(1000, 700)
     editor.body.setCurrentIndex(1)
     editor.show()
@@ -572,7 +597,7 @@ def test_integration_table_text_stays_readable(qapp, table_name, focused, select
     from PySide6.QtGui import QColor, QPalette
     from ecoflow_monitor.ui.theme import settings_style
     from ecoflow_monitor.ui.tokens import COLORS
-    module = afterburner_example()
+    module = demo_integration()
     rule = IntegrationRule("example", module.profiles[0].id, executable="Example.exe", min_soc=0, max_soc=100)
     module = replace(module, application_rules=(rule,), system_rules=(replace(rule, executable=""),))
     editor = IntegrationsEditor()

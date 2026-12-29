@@ -1,4 +1,5 @@
 from importlib import import_module
+import json
 import sys
 from unittest.mock import Mock
 
@@ -114,6 +115,14 @@ def test_smoke_entry_uses_temporary_settings_without_main_instance_guard(qapp, m
     assert entry.main() == 0
     assert len(paths) == 1
     assert not paths[0].parent.exists()
+
+
+def test_smoke_reports_empty_integrations_and_custom_configuration(qapp, monkeypatch, tmp_path):
+    report = tmp_path / "smoke.json"
+    monkeypatch.setattr(sys, "argv", ["ecoflow-monitor", "--smoke-test", "--smoke-output", str(report)])
+    assert entry.main() == 0
+    data = json.loads(report.read_text(encoding="utf-8"))
+    assert data["integrations_empty"] and data["custom_integration"] and data["schema_roundtrip"]
 
 
 @pytest.mark.parametrize("arguments,expected_debug", [([], False), (["--debug"], True)])

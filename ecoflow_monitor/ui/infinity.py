@@ -21,7 +21,15 @@ class InfinityIndicator(QWidget):
         self.outline = QPainterPath()
         self.charge_path = QPainterPath()
         self._fraction = None
+        self._centered = True
         self.hide()
+
+    def set_centered(self, centered):
+        centered = bool(centered)
+        if self._centered == centered:
+            return
+        self._centered = centered
+        self.build_path()
 
     def motion_active(self):
         presentation = self.controller.remaining_presentation
@@ -37,8 +45,20 @@ class InfinityIndicator(QWidget):
             self.build_path()
 
     def build_path(self):
-        width = max(0, min(self.width() - 8, (self.height() - 8) * 2.4, self.fontMetrics().height() * 2.4))
-        height = width / 2.4
+        width_limit = min(self.width() - 8, (self.height() - 8) * 2.4, self.fontMetrics().height() * 2.4)
+        if self._centered:
+            width = max(0, width_limit)
+            height = width / 2.4
+            center_x = self.width() / 2
+        else:
+            height_limit = min(self.height() - 8, (self.height() - 6) * 8 / 9, self.fontMetrics().height())
+            width = max(0, min(width_limit, height_limit * 2.4))
+            height = width / 2.4
+            outer_half = max(3, height / 16 + 2)
+            path_inset = outer_half + 1
+            width = max(0, min(width, self.width() - path_inset - outer_half - 1))
+            height = width / 2.4
+            center_x = path_inset + width / 2
         self.path_height = height
         self.points = []
         self.lengths = [0.0]
@@ -46,7 +66,7 @@ class InfinityIndicator(QWidget):
         self._fraction = None
         for index in range(241):
             angle = index * math.tau / 240
-            point = QPointF(self.width() / 2 + width / 2 * math.sin(angle), self.height() / 2 + height / 2 * math.sin(2 * angle))
+            point = QPointF(center_x + width / 2 * math.sin(angle), self.height() / 2 + height / 2 * math.sin(2 * angle))
             if self.points:
                 distance = point - self.points[-1]
                 self.lengths.append(self.lengths[-1] + math.hypot(distance.x(), distance.y()))

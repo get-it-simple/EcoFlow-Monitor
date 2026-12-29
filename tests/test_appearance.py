@@ -1,5 +1,6 @@
 import ctypes
 from ctypes import wintypes
+from dataclasses import replace
 from types import SimpleNamespace
 
 from PySide6.QtCore import Qt
@@ -7,6 +8,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QStyle, QStyleOptionSlider
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor.adapters import reference_effects
@@ -72,7 +74,7 @@ def test_accent_refresh_preserves_open_dialog_drafts(tmp_path, qapp, monkeypatch
     monkeypatch.setattr(reference_effects, "get_accent_color", lambda: "#1259be")
     runtime = Application(tmp_path / "settings.json", native=False)
     dialog = SettingsWindow(runtime.controller, runtime.window)
-    module = runtime.controller.settings.integrations[0]
+    module = demo_integration()
     profile = ProfileDialog(module, module.profiles[0], dialog)
     try:
         dialog.tabs.setCurrentIndex(2)
@@ -108,41 +110,39 @@ def test_accent_refresh_preserves_open_dialog_drafts(tmp_path, qapp, monkeypatch
         close_runtime(runtime, qapp)
 
 
-def test_percent_sliders_save_reset_cancel_and_rules(tmp_path, qapp):
-    runtime = Application(tmp_path / "settings.json", native=False)
-    dialog = SettingsWindow(runtime.controller, runtime.window)
-    try:
-        dialog.scale.slider.setValue(150)
-        dialog.mini_scale.slider.setValue(125)
-        dialog.mini_alpha.slider.setValue(35)
-        dialog.minimum.toggle.setChecked(True)
-        dialog.minimum.slider.setValue(10)
-        dialog.maximum.toggle.setChecked(True)
-        dialog.maximum.slider.setValue(90)
-        rules = dialog.integrations_editor.system_rules
-        rules.set_rules((IntegrationRule("test", "profile_1"),))
-        from ecoflow_monitor.ui.rules import RuleDialog
-        rule_dialog = RuleDialog(rules.profiles, rules.conditions, False, rules.rules()[0], dialog)
-        rule_dialog.minimum.setValue(15)
-        rule_dialog.maximum.setValue(85)
-        rule_dialog.save()
-        rules.set_rules((rule_dialog.rule,))
-        rule_dialog.deleteLater()
-        assert rules.rules()[0].min_soc == 15 and rules.rules()[0].max_soc == 85
-        dialog.save()
-        stored = runtime.controller.store.load()
-        assert (stored.scale, stored.widget.scale, stored.widget.opacity) == (1.5, 1.25, 0.35)
-        assert (stored.manual_min, stored.manual_max) == (10, 90)
-        dialog.scale.slider.setValue(250)
-        dialog.load_draft()
-        assert dialog.scale.slider.value() == dialog.scale.value() == 150
-        dialog.minimum.toggle.setChecked(False)
-        assert dialog.gather().manual_min is None
-        dialog.reject()
-        assert runtime.controller.store.load() == stored
-    finally:
-        dialog.deleteLater()
-        close_runtime(runtime, qapp)
+def test_percent_sliders_save_reset_cancel_and_rules(settings_window):
+    dialog = settings_window
+    controller = dialog.controller
+    controller.apply_settings(replace(controller.settings, integrations=(demo_integration(),)))
+    dialog.load_draft()
+    dialog.scale.slider.setValue(150)
+    dialog.mini_scale.slider.setValue(125)
+    dialog.mini_alpha.setValue(35)
+    dialog.minimum.toggle.setChecked(True)
+    dialog.minimum.slider.setValue(10)
+    dialog.maximum.toggle.setChecked(True)
+    dialog.maximum.slider.setValue(90)
+    rules = dialog.integrations_editor.system_rules
+    rules.set_rules((IntegrationRule("test", "profile_1"),))
+    from ecoflow_monitor.ui.rules import RuleDialog
+    rule_dialog = RuleDialog(rules.profiles, rules.conditions, False, rules.rules()[0], dialog)
+    rule_dialog.minimum.setValue(15)
+    rule_dialog.maximum.setValue(85)
+    rule_dialog.save()
+    rules.set_rules((rule_dialog.rule,))
+    rule_dialog.deleteLater()
+    assert rules.rules()[0].min_soc == 15 and rules.rules()[0].max_soc == 85
+    dialog.save()
+    stored = controller.store.load()
+    assert (stored.scale, stored.widget.scale, stored.widget.opacity) == (1.5, 1.25, 0.35)
+    assert (stored.manual_min, stored.manual_max) == (10, 90)
+    dialog.scale.slider.setValue(250)
+    dialog.load_draft()
+    assert dialog.scale.slider.value() == dialog.scale.value() == 150
+    dialog.minimum.toggle.setChecked(False)
+    assert dialog.gather().manual_min is None
+    dialog.reject()
+    assert controller.store.load() == stored
 
 
 def test_scale_preview_waits_for_release_and_leaves_other_drafts_responsive(tmp_path, qapp, monkeypatch):
@@ -182,14 +182,17 @@ def test_scale_preview_waits_for_release_and_leaves_other_drafts_responsive(tmp_
             QTest.keyClick(widget_scale.slider, Qt.Key.Key_Right)
             QTest.qWait(90)
         assert runtime.controller.ui_settings.widget.scale == 1
+        assert dashboard._scale_preview_timers[widget_scale].isActive()
         dashboard.hide()
-        QTest.qWait(SCALE_PREVIEW_DELAY_MS + 50)
+        assert not dashboard._scale_preview_timers[widget_scale].isActive()
+        qapp.processEvents()
         assert runtime.controller.ui_settings.widget.scale == 1
         dashboard.show()
         wait_until(qapp, lambda: runtime.controller.ui_settings.widget.scale == 1.03)
         dashboard.scale.setValue(150)
         dashboard.reject()
-        QTest.qWait(SCALE_PREVIEW_DELAY_MS + 50)
+        assert all(not timer.isActive() for timer in dashboard._scale_preview_timers.values())
+        qapp.processEvents()
         assert runtime.controller.preview is None
         assert dashboard.scale.value() == 100
 
@@ -198,7 +201,8 @@ def test_scale_preview_waits_for_release_and_leaves_other_drafts_responsive(tmp_
         dashboard.scale.spin.selectAll()
         QTest.keyClicks(line, "1")
         assert not dashboard.scale.spin.hasAcceptableInput()
-        QTest.qWait(SCALE_PREVIEW_DELAY_MS + 50)
+        assert not dashboard._scale_preview_timers[dashboard.scale].isActive()
+        qapp.processEvents()
         assert runtime.controller.preview is None
         QTest.keyClicks(line, "50")
         assert dashboard.scale.value() == 150

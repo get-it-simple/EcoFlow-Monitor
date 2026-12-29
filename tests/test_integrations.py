@@ -8,13 +8,14 @@ import threading
 from PySide6.QtCore import QFile
 from PySide6.QtWidgets import QDialog
 import pytest
+from integration_fixtures import demo_integration
 from qt_helpers import wait_until as wait_for
 
 from ecoflow_monitor.adapters.elevation import approved_commands, resolve_approved_command
 from ecoflow_monitor.adapters.integrations import IntegrationAdapter, IntegrationObservation, ProcessSnapshot
 from ecoflow_monitor.controller import Controller
 from ecoflow_monitor.domain import ConnectionState, Telemetry
-from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction, afterburner_example, template_tokens
+from ecoflow_monitor.integrations import CliCommand, IntegrationDefinition, IntegrationProfile, IntegrationRule, Reaction, template_tokens
 from ecoflow_monitor.polling import TelemetryPatch
 from ecoflow_monitor.settings import AppSettings, SettingsStore
 from ecoflow_monitor.ui.integrations import IntegrationsEditor, ProfileDialog
@@ -85,42 +86,10 @@ def test_invalid_module_contracts(changes):
         module_example(**changes).validate()
 
 
-def test_afterburner_example_preserves_restrictions():
-    example = afterburner_example()
-    example.validate()
-    assert not example.enabled and not example.auto_enabled and not example.allow_launch
-    assert [profile.slot for profile in example.profiles] == list(range(1, 6))
-    assert all(profile.power_pct is None for profile in example.profiles)
-    with pytest.raises(ValueError):
-        replace(example, allow_launch=True).validate()
-    with pytest.raises(ValueError):
-        replace(example, mapping=(replace(example.mapping[0], arguments=("-setpowerlimit", "150")), *example.mapping[1:])).validate()
-
-
-def test_legacy_settings_migrate_all_msi_values_and_hotkeys():
-    payload = {
-        "version": 1, "language": "uk", "appearance": {"scale": 1.5},
-        "afterburner": {"enabled": True, "auto": True, "executable": "C:/MSI.exe", "gpu_id": "GPU",
-                        "profiles": [{"slot": slot, "label": f"Saved {slot}", "power_pct": 80 + slot} for slot in range(5, 0, -1)]},
-        "automation": {"applications": [{"id": "app", "slot": 2, "executable": "C:/Game.exe"}],
-                       "system": [{"id": "fallback", "slot": 5, "max_soc": 20}]},
-        "hotkeys": [{"action": "toggle_auto", "combo": "ctrl+f1", "enabled": True},
-                    {"action": "profile_2", "combo": "ctrl+f2", "enabled": True}],
-    }
-    settings = AppSettings.from_dict(payload)
-    module = settings.integrations[0]
-    assert module.enabled and module.auto_enabled and module.executable == "C:/MSI.exe" and module.gpu_id == "GPU"
-    assert [profile.label for profile in module.profiles] == [f"Saved {slot}" for slot in range(1, 6)]
-    assert module.application_rules[0].profile_id == "profile_2"
-    assert module.system_rules[0].profile_id == "profile_5"
-    assert [binding.action for binding in settings.hotkeys] == ["auto:afterburner", "profile:afterburner:profile_2", "open_dashboard", "recover_widgets"]
-    assert settings.scale == 1.5 and settings.language == "uk"
-    assert AppSettings.from_dict(settings.to_dict()) == settings
-
-
-def test_deleted_example_stays_deleted_after_restart(tmp_path):
+def test_empty_integrations_stay_empty_after_restart(tmp_path):
     store = SettingsStore(tmp_path / "settings.json")
-    store.save(replace(AppSettings(), integrations=()))
+    assert store.load().integrations == ()
+    store.save(AppSettings())
     assert store.load().integrations == ()
     assert store.load().to_dict()["version"] == 4
 
@@ -175,8 +144,6 @@ def test_dynamic_transition_validates_before_deactivation(monkeypatch):
                                 report=lambda *args: reports.append(args))
     assert result.success and calls == [("--off",), ("--on", "--battery=0", "--output", "2.5")]
     assert [report[:3] for report in reports] == [("a", "deactivation", 1)] * 2 + [("b", "activation", 1)] * 2
-    with pytest.raises(ValueError):
-        replace(afterburner_example(), profiles=(replace(afterburner_example().profiles[0], activation=Reaction(True, (command,))),)).validate()
 
 
 def test_elevated_dynamic_templates_accept_only_approved_numeric_substitutions():
@@ -380,6 +347,7 @@ def test_rejected_activation_history_survives_disable_and_clears_at_shutdown(con
 
 
 def test_editor_shortcut_and_draft_reset(controller: Controller, tmp_path, qapp):
+    controller.apply_settings(replace(controller.settings, integrations=(demo_integration(),)))
     executable = tmp_path / "Програма.exe"
     executable.write_bytes(b"synthetic")
     shortcut = tmp_path / "Ярлик.lnk"
@@ -399,21 +367,24 @@ def test_editor_shortcut_and_draft_reset(controller: Controller, tmp_path, qapp)
         dialog.deleteLater()
 
 
-def test_editor_add_delete_restore_and_duplicate(qapp, monkeypatch):
+def test_editor_add_delete_and_duplicate(qapp, monkeypatch):
     monkeypatch.setattr("ecoflow_monitor.ui.integrations.confirm", lambda *args: True)
     editor = IntegrationsEditor()
-    editor.load((afterburner_example(),))
+    editor.load((demo_integration(),))
     try:
         editor.remove()
         assert editor.modules() == ()
         creation = IntegrationCreationDialog(editor.modules(), editor)
-        creation.use_example()
+        assert not creation.save_button.isEnabled()
+        creation.label.setText("New integration")
         creation.save()
         editor.add_module(creation.module)
         creation.deleteLater()
-        assert editor.modules()[0] == afterburner_example()
+        assert len(editor.modules()) == 1
+        assert editor.modules()[0].label == "New integration"
+        assert not editor.modules()[0].enabled
         with pytest.raises(ValueError):
-            editor.add_module(afterburner_example())
+            editor.add_module(creation.module)
         editor.add_module(module_example())
         assert len(editor.modules()) == 2
         editor.selector.setCurrentIndex(0)
@@ -451,9 +422,8 @@ def test_profile_technical_details_roundtrip_and_legacy_default():
         IntegrationDefinition.from_dict(payload)
 
 
-@pytest.mark.parametrize("driver", ["cli", "afterburner"])
-def test_profile_editor_saves_technical_details_for_all_drivers(qapp, driver):
-    module = module_example() if driver == "cli" else afterburner_example()
+def test_profile_editor_saves_technical_details(qapp):
+    module = module_example()
     profile = replace(module.profiles[0], power_pct=85)
     dialog = ProfileDialog(module, profile)
     try:
@@ -660,9 +630,10 @@ def test_no_rule_stale_disable_and_shutdown_do_not_deactivate(controller: Contro
 
 def test_module_hotkey_removal_is_saved(controller: Controller, qapp, monkeypatch):
     monkeypatch.setattr("ecoflow_monitor.ui.integrations.confirm", lambda *args: True)
+    controller.apply_settings(replace(controller.settings, integrations=(demo_integration(),)))
     dialog = SettingsWindow(controller)
     try:
-        assert "profile:afterburner:profile_1" in dialog.hotkey_rows
+        assert "profile:demo:profile_1" in dialog.hotkey_rows
         dialog.integrations_editor.remove()
         assert tuple(dialog.hotkey_rows) == ("toggle_monitor", "toggle_mini", "open_dashboard", "recover_widgets", "toggle_main")
         dialog.save()
@@ -670,18 +641,3 @@ def test_module_hotkey_removal_is_saved(controller: Controller, qapp, monkeypatc
         assert {binding.action for binding in controller.store.load().hotkeys} == {"toggle_monitor", "toggle_mini", "open_dashboard", "recover_widgets", "toggle_main"}
     finally:
         dialog.deleteLater()
-
-@pytest.mark.parametrize("profiles", [
-    [],
-    [{"slot": True}, {"slot": 2}, {"slot": 3}, {"slot": 4}, {"slot": 5}],
-    [{"slot": 1}, {"slot": 1}, {"slot": 3}, {"slot": 4}, {"slot": 5}],
-])
-def test_damaged_legacy_profiles_enter_recovery_without_rewriting(tmp_path, profiles):
-    path = tmp_path / "settings.json"
-    content = json.dumps({"version": 1, "afterburner": {"profiles": profiles}})
-    path.write_text(content, encoding="utf-8")
-    from ecoflow_monitor.settings import SettingsError
-    store = SettingsStore(path)
-    with pytest.raises(SettingsError):
-        store.load()
-    assert store.recovery and path.read_text(encoding="utf-8") == content

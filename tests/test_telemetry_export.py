@@ -65,6 +65,7 @@ def next_event(response):
 def test_export_settings_default_and_round_trip():
     data = AppSettings().to_dict()
     data.pop("telemetry_export")
+    data.pop("rtss_export")
     assert AppSettings.from_dict(data).telemetry_export == ExportPreferences()
     data["telemetry_export"] = {
         "enabled": True, "port": 12345, "mode": "interval", "interval_seconds": 12,
@@ -75,6 +76,32 @@ def test_export_settings_default_and_round_trip():
     for changes in ({"port": True}, {"port": 0}, {"interval_seconds": 3601}, {"mode": "invalid"}, {"commands": 1}):
         with pytest.raises(ValueError, match="export_invalid"):
             AppSettings.from_dict({**data, "telemetry_export": changes})
+
+
+def test_rtss_export_preference_defaults_off_and_round_trips_in_schema_four():
+    settings = AppSettings()
+    assert settings.telemetry_export.rtss_mode == "off"
+
+    data = settings.to_dict()
+    assert data["version"] == 4
+    assert "rtss_mode" not in data["telemetry_export"]
+    data["rtss_export"] = {"enabled": True}
+    restored = AppSettings.from_dict(data)
+    assert restored.telemetry_export.rtss_mode == "rtss"
+    assert AppSettings.from_dict(restored.to_dict()) == restored
+
+    legacy_data = {**data, "version": 3, "telemetry_export": {"enabled": True}}
+    legacy_data.pop("rtss_export")
+    migrated = AppSettings.from_dict(legacy_data)
+    assert migrated.telemetry_export.enabled is True
+    assert migrated.telemetry_export.rtss_mode == "off"
+
+    external = replace(settings, telemetry_export=ExportPreferences(rtss_mode="external"))
+    assert external.to_dict()["rtss_export"] == {"mode": "external", "enabled": False}
+    assert AppSettings.from_dict(external.to_dict()) == external
+
+    with pytest.raises(ValueError, match="export_invalid"):
+        ExportPreferences.from_dict({"rtss_enabled": 1})
 
 
 @pytest.mark.parametrize("show_private", [False, True])
@@ -246,6 +273,29 @@ def test_periodic_export_keeps_cadence_and_drops_invalid_readings(tmp_path, qapp
         controller.stop()
 
 
+def test_changing_sensor_output_keeps_an_http_stream_open(tmp_path, qapp, session_cache, monkeypatch):
+    from ecoflow_monitor.adapters.performance_counters import PerformanceCounterAdapter
+    from ecoflow_monitor.adapters.rtss import RtssAdapter
+
+    monkeypatch.setattr(RtssAdapter, "update", lambda self, text: "waiting")
+    monkeypatch.setattr(PerformanceCounterAdapter, "update", lambda self, values: "registration_required")
+    store = SettingsStore(tmp_path / "settings.json")
+    prefs = ExportPreferences(enabled=True, port=free_port())
+    store.save(replace(AppSettings(), telemetry_export=prefs))
+    controller = Controller(store, MemoryCredentials(), credential_cache=session_cache)
+    try:
+        controller.start()
+        with request(prefs.port, "/v1/telemetry/stream") as response:
+            assert next_event(response)["values"] == {}
+            for mode, charge in (("rtss", 64), ("external", 65), ("off", 66)):
+                controller.apply_settings(replace(controller.settings, telemetry_export=replace(prefs, rtss_mode=mode)))
+                patch = TelemetryPatch(("battery_level",), (("battery_level", charge),))
+                controller._completed("api", controller._generation, ("telemetry", patch), None)
+                assert next_event(response)["values"]["battery_level"] == charge
+    finally:
+        controller.stop()
+
+
 def test_export_settings_stage_options_until_save_and_reset(tmp_path, qapp, session_cache):
     controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
     window = SettingsWindow(controller)
@@ -265,6 +315,253 @@ def test_export_settings_stage_options_until_save_and_reset(tmp_path, qapp, sess
         window.export_switches["show_serial"].setChecked(True)
         window.load_draft()
         assert not window.export_switches["show_serial"].isChecked()
+    finally:
+        window.close()
+        controller.stop()
+
+
+def test_sensor_output_is_independent_staged_and_reset_with_export_settings(tmp_path, qapp, session_cache, monkeypatch):
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    registration = []
+    monkeypatch.setattr(controller, "register_external_sensors", lambda: registration.append(True))
+    window = SettingsWindow(controller)
+    try:
+        assert not window.sensor_output_section.header.isChecked()
+        assert window.sensor_output_section.body.isHidden()
+        assert not window.http_export_section.header.isChecked()
+        assert window.http_export_section.body.isHidden()
+        assert not window.export_controls.isEnabled()
+        assert window.rtss_mode.isEnabled()
+        assert window.rtss_mode.accessibleName()
+        assert [window.rtss_mode.itemData(index) for index in range(window.rtss_mode.count())] == ["off", "rtss", "external"]
+        assert window.register_sensors.isHidden()
+
+        window.sensor_output_section.set_expanded(True)
+        assert not window.sensor_output_section.body.isHidden()
+        assert window.http_export_section.body.isHidden()
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData("external"))
+        window.http_export_section.set_expanded(True)
+        assert not window.http_export_section.body.isHidden()
+        assert not window.sensor_output_section.body.isHidden()
+        window.sensor_output_section.set_expanded(False)
+        assert window.sensor_output_section.body.isHidden()
+        assert not window.http_export_section.body.isHidden()
+        window.sensor_output_section.set_expanded(True)
+        window.export_enabled.setChecked(True)
+        assert window.gather(False).telemetry_export.enabled
+        assert window.gather(False).telemetry_export.rtss_mode == "external"
+        assert controller.settings.telemetry_export.rtss_mode == "off"
+        assert not registration
+        assert not window.register_sensors.isHidden()
+        window.register_sensors.click()
+        assert registration == [True]
+        assert controller.settings.telemetry_export.rtss_mode == "off"
+
+        window.save()
+        assert controller.store.load().telemetry_export.rtss_mode == "external"
+        assert controller.settings.telemetry_export.rtss_mode == "external"
+        assert registration == [True]
+
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData("off"))
+        window.export_enabled.setChecked(False)
+        assert window.register_sensors.isHidden()
+        assert window.gather(False).telemetry_export.rtss_mode == "off"
+        assert not window.gather(False).telemetry_export.enabled
+        window.load_draft()
+        assert window.rtss_mode.currentData() == "external"
+        assert window.export_enabled.isChecked()
+    finally:
+        window.close()
+        controller.stop()
+
+
+@pytest.mark.parametrize("availability", ["current", "legacy", "unknown"])
+@pytest.mark.parametrize("mode", ["off", "rtss", "external"])
+def test_external_sensor_removal_is_available_for_detected_registration_in_any_mode(
+    tmp_path, qapp, session_cache, availability, mode
+):
+    from ecoflow_monitor.i18n import t
+
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    window = SettingsWindow(controller)
+    try:
+        controller.external_registration_availability = availability
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData(mode))
+        window._refresh_rtss_status()
+        assert not window.unregister_sensors.isHidden()
+        assert window.unregister_sensors.text() == t("export_external_unregister")
+        assert window.unregister_sensors.accessibleName()
+
+        controller.external_registration_status = "unregistering"
+        window._refresh_rtss_status()
+        assert not window.external_setup_status.isHidden()
+        assert window.external_setup_status.text() == t("export_external_status_unregistering")
+        assert not window.register_sensors.isEnabled()
+        assert not window.unregister_sensors.isEnabled()
+    finally:
+        window.close()
+        controller.stop()
+
+
+def test_external_sensor_removal_button_hides_when_registration_is_absent(tmp_path, qapp, session_cache):
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    window = SettingsWindow(controller)
+    try:
+        controller.external_registration_availability = "absent"
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData("off"))
+        window._refresh_rtss_status()
+        assert window.unregister_sensors.isHidden()
+    finally:
+        window.close()
+        controller.stop()
+
+
+def test_external_sensor_registration_refreshes_when_settings_shows_or_service_tab_opens(
+    tmp_path, qapp, session_cache, monkeypatch
+):
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    refreshes = []
+    monkeypatch.setattr(controller, "refresh_external_sensor_registration", lambda: refreshes.append(True))
+    window = SettingsWindow(controller)
+    try:
+        window.show()
+        qapp.processEvents()
+        assert refreshes == [True]
+        window.connection_tabs.setCurrentIndex(window.service_tab_index)
+        assert refreshes == [True, True]
+    finally:
+        window.close()
+        controller.stop()
+
+
+@pytest.mark.parametrize("status", [
+    "unregistered", "unregistration_cancelled", "unregistration_failed", "unregistration_setup_missing",
+])
+def test_external_sensor_removal_feedback_remains_visible_after_mode_change(tmp_path, qapp, session_cache, status):
+    from ecoflow_monitor.i18n import t
+
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    window = SettingsWindow(controller)
+    try:
+        controller.external_registration_availability = "absent"
+        controller.external_registration_status = status
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData("off"))
+        window._refresh_rtss_status()
+        assert window.unregister_sensors.isHidden()
+        assert not window.external_setup_status.isHidden()
+        assert window.external_setup_status.text() == t(f"export_external_status_{status}")
+    finally:
+        window.close()
+        controller.stop()
+
+
+@pytest.mark.parametrize("approve", [False, True])
+def test_external_sensor_removal_confirmation_defaults_to_cancel_and_preserves_draft(
+    tmp_path, qapp, session_cache, monkeypatch, approve
+):
+    from ecoflow_monitor.i18n import t
+
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), MemoryCredentials(), credential_cache=session_cache)
+    called = []
+    monkeypatch.setattr(controller, "unregister_external_sensors", lambda: called.append(True))
+    controller.external_registration_availability = "current"
+    window = SettingsWindow(controller)
+    prompts = []
+    monkeypatch.setattr(
+        "ecoflow_monitor.ui.settings_window.confirm",
+        lambda parent, message, title_key, action_label_key: prompts.append((parent, message, title_key, action_label_key)) or approve,
+    )
+    try:
+        window.export_port.setValue(12345)
+        window.rtss_mode.setCurrentIndex(window.rtss_mode.findData("rtss"))
+        window._confirm_unregister_external_sensors()
+        assert prompts == [(
+            window, t("export_external_unregister_confirmation"),
+            "export_external_unregister_title", "export_external_unregister",
+        )]
+        assert called == ([True] if approve else [])
+        assert window.gather(False).telemetry_export.port == 12345
+        assert window.gather(False).telemetry_export.rtss_mode == "rtss"
+        assert window.export_port.value() == 12345
+    finally:
+        window.close()
+        controller.stop()
+
+
+def test_external_sensor_removal_confirmation_uses_destructive_action_and_cancel_default(monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+    from ecoflow_monitor.ui import dialogs
+
+    original_message_box = QMessageBox
+    prompt_data = {}
+
+    class Confirmation:
+        ButtonRole = original_message_box.ButtonRole
+
+        def __init__(self, parent):
+            self.buttons = prompt_data["buttons"] = []
+
+        def setWindowTitle(self, title):
+            prompt_data["title"] = title
+
+        def setText(self, message):
+            prompt_data["message"] = message
+
+        def setStyleSheet(self, stylesheet):
+            prompt_data["styled"] = bool(stylesheet)
+
+        def addButton(self, label, role):
+            button = object()
+            self.buttons.append((button, label, role))
+            return button
+
+        def setDefaultButton(self, button):
+            prompt_data["default"] = button
+
+        def exec(self):
+            prompt_data["executed"] = True
+
+        def clickedButton(self):
+            return None
+
+        def deleteLater(self):
+            prompt_data["deleted"] = True
+
+    monkeypatch.setitem(vars(dialogs), QMessageBox.__name__, Confirmation)
+    assert not dialogs.confirm(
+        None, "Remove only EcoFlow Monitor counters.",
+        title_key="export_external_unregister_title", action_label_key="export_external_unregister",
+    )
+    remove_button, remove_label, remove_role = prompt_data["buttons"][0]
+    cancel_button, cancel_label, cancel_role = prompt_data["buttons"][1]
+    from ecoflow_monitor.i18n import t
+
+    assert remove_label == t("export_external_unregister")
+    assert remove_role == original_message_box.ButtonRole.DestructiveRole
+    assert cancel_label == t("cancel")
+    assert cancel_role == original_message_box.ButtonRole.RejectRole
+    assert prompt_data["default"] is cancel_button
+    assert prompt_data["styled"] and prompt_data["executed"] and prompt_data["deleted"]
+
+
+@pytest.mark.parametrize(
+    ("mode", "status", "translation_key"),
+    (("off", "off", "export_rtss_status_off"), ("rtss", "waiting", "export_rtss_status_waiting"),
+     ("rtss", "waiting_data", "export_rtss_status_waiting_data"), ("rtss", "publishing", "export_rtss_status_publishing"),
+     ("rtss", "unavailable", "export_rtss_status_unavailable"),
+     ("external", "registration_required", "export_external_status_registration_required")),
+)
+def test_rtss_export_status_uses_localized_controller_state(tmp_path, qapp, session_cache, mode, status, translation_key):
+    from ecoflow_monitor.i18n import t
+
+    store = SettingsStore(tmp_path / "settings.json")
+    store.save(replace(AppSettings(), telemetry_export=ExportPreferences(rtss_mode=mode)))
+    controller = Controller(store, MemoryCredentials(), credential_cache=session_cache)
+    window = SettingsWindow(controller)
+    try:
+        controller.rtss_export.status = status
+        window._refresh_rtss_status()
+        assert window.rtss_status.text() == t(translation_key)
     finally:
         window.close()
         controller.stop()
@@ -311,7 +608,8 @@ def test_command_stream_reports_actual_manual_transition_without_arguments(tmp_p
 @pytest.mark.design
 @pytest.mark.parametrize("language", ["en", "uk"])
 def test_export_controls_fit_in_scrollable_service_at_high_scale(tmp_path, qapp, session_cache, language):
-    from PySide6.QtCore import QPoint
+    from PySide6.QtCore import QPoint, Qt
+    from PySide6.QtTest import QTest
     from ecoflow_monitor.i18n import t
 
     store = SettingsStore(tmp_path / "settings.json")
@@ -322,11 +620,42 @@ def test_export_controls_fit_in_scrollable_service_at_high_scale(tmp_path, qapp,
         window.resize(880, 600)
         window.show()
         window.tabs.setCurrentIndex(0)
-        window.connection_tabs.setCurrentIndex(1)
-        window.export_section.set_expanded(True)
+        window.connection_tabs.setCurrentIndex(window.service_tab_index)
+        window.activateWindow()
+        qapp.processEvents()
+        window.sensor_output_section.header.setFocus()
+        assert window.sensor_output_section.header.hasFocus()
+        QTest.keyClick(window.sensor_output_section.header, Qt.Key.Key_Tab)
+        assert window.http_export_section.header.hasFocus()
+        QTest.keyClick(window.http_export_section.header, Qt.Key.Key_Tab, Qt.KeyboardModifier.ShiftModifier)
+        assert window.sensor_output_section.header.hasFocus()
+        QTest.keyClick(window.sensor_output_section.header, Qt.Key.Key_Space)
+        assert window.sensor_output_section.body.isVisible()
+        assert not window.http_export_section.body.isVisible()
+        window.http_export_section.header.setFocus()
+        assert window.http_export_section.header.hasFocus()
+        QTest.keyClick(window.http_export_section.header, Qt.Key.Key_Space)
+        assert window.http_export_section.body.isVisible()
+        assert window.sensor_output_section.body.isVisible()
         window.export_enabled.setChecked(True)
+        controller.external_registration_availability = "unknown"
+        window.rtss_mode.setFocus()
+        QTest.keyClick(window.rtss_mode, Qt.Key.Key_End)
+        assert window.rtss_mode.currentData() == "external"
         qapp.processEvents()
         page = window.tabs.currentWidget()
+        page.ensureWidgetVisible(window.rtss_mode, 0, 0)
+        qapp.processEvents()
+        assert window.rtss_mode.isVisible() and window.rtss_mode.accessibleName() == t("export_rtss_mode")
+        assert page.viewport().rect().contains(window.rtss_mode.mapTo(page.viewport(), QPoint()))
+        page.ensureWidgetVisible(window.register_sensors, 0, 0)
+        qapp.processEvents()
+        assert window.register_sensors.isVisible() and window.register_sensors.text() == t("export_external_register")
+        assert page.viewport().rect().contains(window.register_sensors.mapTo(page.viewport(), QPoint()))
+        page.ensureWidgetVisible(window.unregister_sensors, 0, 0)
+        qapp.processEvents()
+        assert window.unregister_sensors.isVisible() and window.unregister_sensors.text() == t("export_external_unregister")
+        assert page.viewport().rect().contains(window.unregister_sensors.mapTo(page.viewport(), QPoint()))
         page.ensureWidgetVisible(window.export_switches["show_private"], 0, 0)
         qapp.processEvents()
         toggle = window.export_switches["show_private"]

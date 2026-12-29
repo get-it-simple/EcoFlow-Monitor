@@ -6,6 +6,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPointF, QRect, Qt
 from PySide6.QtGui import QEnterEvent, QScreen
 from PySide6.QtTest import QTest
+from integration_fixtures import demo_integration
 
 from ecoflow_monitor import i18n
 from ecoflow_monitor.application import Application
@@ -182,12 +183,12 @@ def test_notifications_empty_live_updates_and_target_preserve_drafts(runtime, qa
 
 
 def test_notification_selects_integration_by_stable_id(runtime):
-    modules = runtime.controller.settings.integrations
-    runtime.controller.settings = replace(runtime.controller.settings, integrations=(replace(modules[0], enabled=True), *modules[1:]))
+    controller = runtime.controller
+    module = replace(demo_integration(), enabled=True)
+    controller.apply_settings(replace(controller.settings, integrations=(module,)))
     runtime.dashboard.load_draft()
     indicator = runtime.dashboard.monitoring.notifications
-    indicator.refresh(runtime.controller)
-    module = next(module for module in runtime.controller.settings.integrations if module.enabled)
+    indicator.refresh(controller)
     indicator.click()
     indicator.dialog.buttons["integration:" + module.id].click()
     assert runtime.dashboard.page_keys[runtime.dashboard.tabs.currentIndex()] == "integrations"

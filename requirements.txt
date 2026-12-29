@@ -3,3 +3,4 @@ httpx>=0.28,<1
 paho-mqtt>=2.1,<3
 psutil>=6,<8
 pywin32>=311; sys_platform == "win32"
+atomicshm==0.1.0; sys_platform == "win32"

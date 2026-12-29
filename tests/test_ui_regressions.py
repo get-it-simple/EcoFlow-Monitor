@@ -4,6 +4,7 @@ import ctypes
 import time
 
 import pytest
+from integration_fixtures import demo_settings
 from qt_helpers import close_runtime
 from PySide6.QtCore import QPoint, Qt, QTimer
 from PySide6.QtTest import QTest
@@ -20,7 +21,7 @@ from ecoflow_monitor.ui.integrations import CommandDialog
 
 @pytest.fixture
 def runtime(tmp_path, qapp):
-    instance = Application(tmp_path / "settings.json", native=False)
+    instance = Application(demo_settings(tmp_path / "settings.json"), native=False)
     yield instance
     close_runtime(instance, qapp)
     i18n.setup("en")

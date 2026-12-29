@@ -11,6 +11,7 @@ import pytest
 from PySide6.QtCore import QEvent, QObject
 from PySide6.QtGui import QPlatformSurfaceEvent
 from PySide6.QtWidgets import QMessageBox, QWidget
+from integration_fixtures import demo_integration, demo_settings
 from qt_helpers import close_runtime, wait_until
 
 from ecoflow_monitor.adapters.ecoflow import Credentials, Device, EcoFlowClient
@@ -74,7 +75,7 @@ def test_helper_does_not_launch_if_pause_arrives_during_target_check(activity_co
     monkeypatch.setattr(adapter, "inspect", inspect)
     monkeypatch.setattr("ecoflow_monitor.adapters.elevation.launch_helper", lambda *args: pytest.fail("Unexpected UAC launch"))
     with pytest.raises(ActivityCancelled):
-        adapter.start_elevated(controller.settings.integrations[0], lambda: not controller.system_activity.paused)
+        adapter.start_elevated(demo_integration(), lambda: not controller.system_activity.paused)
     assert not adapter.sessions
 
 
@@ -93,7 +94,7 @@ def test_helper_checks_cancellation_after_opening_listener(activity_controller, 
             pass
     monkeypatch.setattr("ecoflow_monitor.adapters.elevation.Listener", Listener)
     monkeypatch.setattr("ecoflow_monitor.adapters.elevation.launch_helper", lambda *args: pytest.fail("Unexpected UAC launch"))
-    session = ElevatedSession(controller.settings.integrations[0], sys.executable)
+    session = ElevatedSession(demo_integration(), sys.executable)
     with pytest.raises(ActivityCancelled):
         session.start(lambda: not controller.system_activity.paused)
     assert session.handle is None and session.connection is None
@@ -370,9 +371,9 @@ def activity_controller(tmp_path, qapp, session_cache):
         def devices(self):
             return (Device("TEST", "Synthetic", True),)
 
-    instance = Controller(SettingsStore(tmp_path / "settings.json"), CredentialsStore(), Integrations(),
+    instance = Controller(SettingsStore(demo_settings(tmp_path / "settings.json")), CredentialsStore(), Integrations(),
                           lambda credentials: Client(), lambda: now[0], session_cache)
-    module = replace(instance.settings.integrations[0], enabled=True, auto_enabled=True,
+    module = replace(demo_integration(), enabled=True, auto_enabled=True,
                      system_rules=(IntegrationRule("fallback", "profile_5"),))
     instance.settings = replace(instance.settings, serial="TEST", integrations=(module,))
     instance._update_demand()
@@ -394,7 +395,7 @@ def test_pause_blocks_all_new_work_without_changing_auto_or_cache(activity_contr
     controller.refresh()
     controller.discover()
     controller.collect_diagnostics()
-    controller.request_profile("afterburner", "profile_3")
+    controller.request_profile("demo", "profile_3")
     controller.tick()
     qapp.processEvents()
     assert not controller._timer.isActive() and not controller._active
@@ -500,8 +501,8 @@ def test_scan_from_before_pause_cannot_unlock_automation(activity_controller, qa
         qapp.processEvents()
         release.set()
         wait_until(qapp, lambda: not controller._active)
-        assert controller._resume_scans == {"afterburner"}
-        assert not controller.integration_states["afterburner"].observation.ready
+        assert controller._resume_scans == {"demo"}
+        assert not controller.integration_states["demo"].observation.ready
         controller.tick()
         wait_until(qapp, lambda: not controller._active)
         assert not controller._resume_scans
@@ -597,7 +598,7 @@ def test_running_cli_finishes_without_starting_next_step(activity_controller, qa
     monkeypatch.setattr("ecoflow_monitor.adapters.integrations.subprocess.run", run)
     controller.integration_adapter = adapter
     module = controller.settings.integrations[0]
-    profile = replace(module.profiles[4], activation=Reaction(True, ("{app} -profile5",) * commands))
+    profile = replace(module.profiles[4], activation=Reaction(True, ("{app} {cli:profile_5}",) * commands))
     controller.settings = replace(controller.settings, integrations=(replace(module, profiles=(*module.profiles[:4], profile)),))
     state = controller.integration_states[module.id]
     state.observation = IntegrationObservation("integration_ready")

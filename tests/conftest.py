@@ -39,6 +39,30 @@ def session_cache():
     cache.close()
 
 
+@pytest.fixture
+def settings_controller(tmp_path, qapp, session_cache):
+    from qt_helpers import NoCredentials
+    from ecoflow_monitor.controller import Controller
+    from ecoflow_monitor.settings import SettingsStore
+    controller = Controller(SettingsStore(tmp_path / "settings.json"), NoCredentials(), credential_cache=session_cache)
+    try:
+        yield controller
+    finally:
+        controller.stop()
+
+
+@pytest.fixture
+def settings_window(settings_controller, qapp):
+    from ecoflow_monitor.ui.settings_window import SettingsWindow
+    from qt_helpers import flush_deletions
+    dialog = SettingsWindow(settings_controller)
+    try:
+        yield dialog
+    finally:
+        dialog.deleteLater()
+        flush_deletions(qapp)
+
+
 @pytest.fixture(scope="session")
 def qapp():
     from PySide6.QtWidgets import QApplication

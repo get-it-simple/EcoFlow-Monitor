@@ -463,6 +463,52 @@ def test_telemetry_updates_keep_adaptive_widget_and_details_readings_stable(runt
 
 
 @pytest.mark.design
+@pytest.mark.parametrize("language,scale,size", [("en", 1, (520, 350)), ("uk", 1.25, (520, 350))],
+                         ids=["en-100%-wide", "uk-125%-wide"])
+def test_adaptive_runtime_contour_is_centered_in_widget_and_details(runtime, qapp, language, scale, size):
+    controller = runtime.controller
+    controller.apply_settings(replace(controller.settings, language=language, scale=scale))
+    controller.update_widget(enabled=True, scale=scale, small_metrics=METRICS, large_metrics=METRICS,
+                             expanded_metrics=())
+    controller.connection = ConnectionState.LIVE
+    controller.telemetry = Telemetry(700, 700, 72, time.time(), controller.clock(), 20, 80,
+                                     ports=(("ac_input", 700),))
+    widget = runtime.widget
+    widget.resize(*size)
+    widget.show()
+    wait_until(qapp, lambda: "estimated_runtime" in widget.composition.visible)
+    qapp.processEvents()
+
+    def assert_centered_contour(reading):
+        indicator = reading.infinity
+        assert indicator.isVisible()
+        assert indicator.outline.elementCount() > 0
+        path_bounds = indicator.outline.boundingRect()
+        half_outline = (max(2, indicator.path_height / 8) + 4) / 2
+        painted_bounds = path_bounds.adjusted(-half_outline, -half_outline, half_outline, half_outline)
+        value_bounds = reading.value.contentsRect()
+        contour_center = indicator.mapTo(reading, painted_bounds.center().toPoint()).x()
+        content_center = reading.value.mapTo(reading, value_bounds.center()).x()
+        assert abs(contour_center - content_center) <= 2
+        painted_rect = painted_bounds.toAlignedRect()
+        assert indicator.rect().left() <= painted_rect.left()
+        assert indicator.rect().right() >= painted_rect.right()
+
+    reading = widget.readings["estimated_runtime"]
+    assert reading.value.alignment() & Qt.AlignmentFlag.AlignHCenter
+    assert_centered_contour(reading)
+
+    controller.update_widget(enabled=True, scale=scale, small_metrics=METRICS[:3], large_metrics=METRICS[:3],
+                             expanded_metrics=("estimated_runtime",))
+    wait_until(qapp, lambda: widget.composition.details == ("estimated_runtime",))
+    widget.reveal_button.setChecked(True)
+    wait_until(qapp, lambda: widget.details.isVisible())
+    details_reading = widget.details.readings["estimated_runtime"]
+    assert details_reading.value.alignment() & Qt.AlignmentFlag.AlignLeft
+    assert_centered_contour(details_reading)
+
+
+@pytest.mark.design
 def test_large_to_wide_releases_hero_minimum_without_clipping(runtime, qapp):
     runtime.controller.update_widget(enabled=True)
     widget = runtime.widget
